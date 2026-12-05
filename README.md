@@ -1,0 +1,230 @@
+# RustOpen
+
+打开所有日常文件：代码、配置、JSON、Markdown、图片 —— 一个窗口看完。
+
+用 Rust + [GPUI Kit](https://gpui-kit.com) 写的 Windows 桌面文本 / 代码阅读器。打开代码、配置、JSON、Markdown、图片，都能高亮、折叠、预览，并有一套即时生效的设置面板。
+
+![主界面](docs/ui-light.png)
+
+> **改名说明（RustNote → RustOpen）**：程序名、exe 文件名、窗口标题、`%APPDATA%` 配置目录、资源管理器右键菜单、注册表键（`RustOpen.Document` / `Applications\rustopen.exe`）与图标资源已全部统一为 RustOpen。旧版写下的 `RustNote*` 注册表键在首次运行 `--register-shell` 或启动时会被自动清理；`%APPDATA%\RustNote\settings.json` 会在首次启动时自动搬到 `%APPDATA%\RustOpen\`。
+
+## 功能
+
+| 能力 | 说明 |
+| --- | --- |
+| 多格式打开 | 命令行参数、菜单「文件 → 打开文件…」、拖放文件进窗口、资源管理器右键「用 RustOpen 打开」 |
+| 编码无损 | 识别 UTF-8 / UTF-8 BOM / UTF-16 LE / UTF-16 BE / GBK，按原编码与原换行符写回；解不出的字节按只读打开，不会写坏原文件 |
+| 语法高亮 | tree-sitter：Rust / Python / JS / TS / HTML / CSS / Bash / TOML / YAML / Markdown / Json / C / C++ / C# / Go / Java / Lua / SQL / Make / CMake / Diff / Protobuf；文件名没有点扩展名时按结尾字母推断（`xxx通用版json` 也能高亮） |
+| 自定义字体 | 设置 → 「字体目录」：选一个装着 .ttf/.otf 的文件夹（如 D:\MapleMono-NF-CN-unhinted），启动时载入 Regular / Bold 两份，家族名直接出现在「等宽字体」列表里，不必把字体装进系统 |
+| 代码折叠 | 花括号区域、Markdown 标题、缩进块；菜单「编辑 → 折叠全部 / 展开全部」 |
+| 一键格式化 | 菜单「编辑 → 格式化」或 `Ctrl+Shift+F`（或 `Shift+Alt+F`）：把压成一行的 JSON / JSONC 重新缩进成多行，键顺序、数值、转义与注释原样保留，缩进宽度跟随设置里的 Tab 宽度；文件没有点扩展名（如 `xxx通用版json`）时按内容判断，`{` / `[` 开头即可格式化 |
+| 查找替换 | `Ctrl+F` / `Ctrl+H` 面板：区分大小写、全词、上下跳转、单次替换与全部替换，状态显示第几行第几列 |
+| 大纲侧栏 | 按语言抽取 Markdown 标题与代码符号，点击跳转 |
+| Markdown 双栏 | 左源码右渲染，相对路径图片按文档所在目录解析，预览宽度可调、深色主题下有独立底色 |
+| 图片预览 | png / jpg / jpeg / gif / webp / bmp / ico；滚轮上下滚动、Ctrl+滚轮缩放、菜单「视图 → 放大 / 缩小」、适应宽度（按窗口宽度拟合）、1:1 重置；长图可纵向滚动，状态栏显示原始像素尺寸 |
+| PDF 预览 | 用系统 `Windows.Data.Pdf` 在后台线程渲染，逐页纵向排列、滚轮滚动、Ctrl+滚轮缩放；结果缓存在 `%APPDATA%\RustOpen\pdf-cache`，二次打开秒开 |
+| 文件夹浏览 | 拖一个目录进窗口或用「文件夹」按钮选择，左侧生成目录树（可折叠、跳过 `target`/`.git`/`node_modules`），点文件在右侧打开 |
+| 多标签 | 标签横向滚动、中键关闭、`Ctrl+W` 关闭、未保存标签带圆点 |
+| 文档安全 | 关闭标签 / 关闭窗口 / 退出时对未保存内容逐个确认（保存 / 不保存 / 取消） |
+| 会话恢复 | 记住上次打开的文件与最近 12 个文件；单实例运行，重复启动会把文件转发到已有窗口 |
+| 外部修改 | 文件在别处被改动时标记「已在磁盘上修改」，可一键重新载入 |
+| 自动保存 | 可配置间隔（默认关闭），只写已命名且有改动的文件 |
+| 全局热键 | 设置里录制一个组合键（如 `Ctrl+Alt+R`），在文件管理器里选中文件后按下，直接用 RustOpen 打开；资源管理器优先走 `ShellWindows`，失败时回退 UI Automation；Arke 等第三方管理器靠地址栏面包屑 + 列表选中项识别 |
+| 设置面板 | 界面主题、代码字体、字号、行号、自动换行、空白符、Tab 宽度、代码配色、并排预览、大纲、图片背景、预览宽度、自动保存、会话恢复、全局热键，改完即时生效 |
+
+### 界面
+
+界面走「安静的工具」路线：只用一套中性灰，加一个朱红强调色（`#D1441A`），不画阴影、不用渐变色块。
+
+- **菜单栏**：Notepad 式的「文件 / 编辑 / 视图」三级菜单，每项左边是图标、右边是该命令的快捷键；右侧常驻搜索与设置两个图标按钮。图标取自内置 Lucide 图标集（随程序打包，不联网、不额外下载）。
+- **标签**：活动标签用 2px 朱红顶边表示，其余标签只靠底色深浅区分；关闭按钮 18×18，悬停才显底。新建的空白标签按 `空白-1`、`空白-2` 递增，关掉一个再新建不会重号。
+- **状态栏**：左侧路径可截断，右侧用同一行的次要文字排 Ln/Col、行数、大小、编码、换行符、语言；未保存只在标签上留一个 6px 朱红圆点。
+- **提示**：打开、保存、格式化的结果以右下角小浮层出现，6 秒后自动消失，不再挤占正文行高。
+- **空状态**：没有打开任何文件时给出拖放提示与三个键帽（`Ctrl O` / `Ctrl N` / `Ctrl F`）。
+- **原生标题栏**：Win11 上通过 DWM 把标题栏、边框、标题文字一起染成与菜单栏相同的颜色，浅色 / 深色下窗口外框与内容不再割裂。
+- **查找栏**：`Ctrl+F` 拉出的横向面板，输入框在左、`Aa` / `全词` / `上一个` / `下一个` / `替换` / `关闭` 在右，中间留白不堆控件。
+
+色板与窗口外框的颜色都写在 `src/look.rs`，改一处即可整体换肤。
+
+### Markdown 双栏
+
+![Markdown](docs/ui-markdown.png)
+
+### 图片预览
+
+![图片预览](docs/ui-image.png)
+
+### 设置面板
+
+![设置（浅色）](docs/settings-light.png)
+
+![设置（深色）](docs/settings-dark.png)
+
+### 深色界面
+
+![深色](docs/ui-dark.png)
+
+## 快捷键
+
+| 操作 | 快捷键 |
+| --- | --- |
+| 新建 | `Ctrl+N` |
+| 打开 | `Ctrl+O` |
+| 保存 | `Ctrl+S` |
+| 另存为 | `Ctrl+Shift+S` |
+| 关闭当前标签 | `Ctrl+W` |
+| 查找 | `Ctrl+F` |
+| 替换 | `Ctrl+H` |
+| 查找框内跳下一个 / 上一个 | `Enter` / `Shift+Enter` |
+| 查找框切到替换输入框 | `Ctrl+E` |
+| 替换当前 / 全部替换 | `Ctrl+Enter` / `Ctrl+Shift+Enter` |
+| 格式化（JSON / JSONC） | `Ctrl+Shift+F` / `Shift+Alt+F` |
+| 重新载入 | `Ctrl+R` |
+| 大纲 | `Ctrl+B` |
+| 全局热键（在资源管理器里选中文件后按） | 设置面板里自定义，默认未启用 |
+| Markdown 预览 | `Ctrl+P` |
+| 设置 | `Ctrl+,` |
+| 关闭面板 / 取消对话框 | `Esc` |
+
+## 命令
+
+```powershell
+rustopen [文件...]           # 打开文件；已有窗口时转发过去
+rustopen --register-shell    # 注册右键菜单 + 打开方式 + 支持的类型
+rustopen --unregister-shell  # 全部移除
+rustopen --write-reg [路径]  # 只导出可合并的 .reg（UTF-16LE）
+rustopen --associate .md     # 只关联一个扩展名
+rustopen --doctor            # 打印注册状态与诊断
+rustopen --dump-selection    # 打印资源管理器当前选中项（排查热键用）
+rustopen --settings          # 启动后直接打开设置面板
+rustopen --version / --help
+```
+
+启动时会检查注册表里的 exe 路径：如果程序被移动过（旧路径已不存在），自动重写为当前路径，右键菜单不会静默失效。
+
+## 设置
+
+设置写在 `%APPDATA%\RustOpen\settings.json`（原子写入，写入前保留 `.bak`），也可以在界面里改：
+
+```json
+{
+  "ui_theme": "light",
+  "code_theme": "warm",
+  "mono_font": "Consolas",
+  "mono_size": 13.0,
+  "ui_font": "Segoe UI",
+  "ui_size": 14.0,
+  "show_line_numbers": true,
+  "tab_size": 4,
+  "wrap": false,
+  "show_whitespace": false,
+  "image_backdrop": "plain",
+  "outline_open": false,
+  "preview_open": true,
+  "preview_width": 560.0,
+  "autosave_seconds": 0,
+  "restore_session": true,
+  "auto_reload": true,
+  "hotkey": "ctrl+alt+r",
+  "font_dir": ""
+}
+```
+
+- `ui_theme`：`light` / `dark`
+- `code_theme`：`warm`（暖白，默认）、`solarized`、`github`、`dracula`（旧配置里的 `contrast` 按 `warm` 读回）
+- `mono_font`：本机任意等宽字体（设置面板列出等宽族，手改 JSON 可写任意已安装字体）
+- `mono_size`：9–32，步进 0.5
+- `image_backdrop`：`plain`（跟随主题）/ `checker` / `dark`
+- `autosave_seconds`：0 关闭，最大 600
+- `hotkey`：全局热键，写法如 `ctrl+alt+r`（必须含 ctrl / alt / win 之一），留空表示关闭；在设置面板里点「全局热键」按钮直接按键录制
+
+配置文件坏了也不会启动失败：字段缺失走默认值，数值越界会被 `sanitize()` 夹紧，未知枚举回落到默认项，解析失败的原文件会备份成 `settings.json.bak`。
+
+## 目录结构
+
+```
+src/
+  main.rs            入口、命令行、单实例转发、窗口创建
+  ui.rs              界面 chrome：菜单栏 / 标签 / 编辑器 / 预览 / 查找 / 大纲 / 状态栏 / 设置面板
+  io.rs              编码与换行识别、原子写入、图片尺寸、二进制嗅探
+  settings.rs        设置模型、读写、字体枚举
+  codetheme.rs       四套代码配色，生成 Zed 兼容的 HighlightTheme JSON
+  shellmenu.rs       右键菜单 / ProgID / 打开方式的注册、注销、导出 .reg、自愈
+  search.rs          查找替换的纯逻辑（匹配、定位、替换全部）
+  outline.rs         大纲抽取与行列换算
+  session.rs         会话与最近文件
+  single_instance.rs 单实例锁与文件转发队列
+  mdpaths.rs         Markdown 相对图片路径改写
+  paths.rs / logging.rs  数据目录与文件日志（含 panic 记录）
+legacy/
+  egui/              早期 egui 版本源码（保留存档，不参与编译）
+samples/             demo.rs / notes.md / config.json / script.py / app.toml
+tools/               截图脚本（user32 合成窗口截图，开发时用）
+docs/                界面截图
+```
+
+## 技术要点
+
+- **编辑器**：`gpui_component::input::EditorState` + `Editor` 元素，语言通过 `.language("rust")` 交给 tree-sitter；文本变化走 `cx.subscribe(&editor, ...)` 监听 `InputEvent::Change`。
+- **写盘安全**：先用 `io::decode` 判定编码与换行，保存时按同一组合 `io::encode` 回去；写盘走同目录临时文件 + 备份 + rename，失败回滚。任何解不出的内容都置只读，图片文档没有「保存」路径。
+- **代码配色**：不是逐 token 手写颜色，而是生成一份 Zed 格式的 `HighlightTheme` JSON（`name / appearance / style.syntax.*`），反序列化后替换 `Theme::global_mut(cx).highlight_theme`，编辑器立即换色。
+- **主题**：`Theme` 分 `colors` 与 `tokens` 两层，`Button::primary()` 读的是 `tokens.button_primary`，所以强调色要两层同时写，否则按钮还是默认蓝。
+- **设置面板**：`Label::new()` 的默认 id 是调用点位置（`CodeLocation`），同一处循环创建多个 Label 会撞 a11y id 直接 panic —— 循环里必须显式 `.id(ElementId::Name(...))`。
+- **单实例**：`instance.lock` 以 `share_mode(0)` 打开，第二个进程打不开即判定已有实例；文件列表写入 `instance.inbox`，主窗口每 700ms 取走并打开。
+- **折叠 / 高亮**：全部由 GPUI Kit 的编辑器组件承担，RustOpen 只负责按扩展名给语言名、按设置给字体与配色。
+
+## 构建与运行
+
+```powershell
+cargo build --release
+.\target\release\rustopen.exe                # 空窗口
+.\target\release\rustopen.exe .\samples\demo.rs .\samples\notes.md
+```
+
+资源管理器右键菜单（写入 HKCU，不需要管理员权限）：
+
+```powershell
+.\target\release\rustopen.exe --register-shell     # 注册
+.\target\release\rustopen.exe --unregister-shell   # 注销
+.\target\release\rustopen.exe --write-reg          # 只导出 .reg 文件
+```
+
+## 测试
+
+```powershell
+cargo test
+```
+
+52 个单元测试，覆盖：编码往返（UTF-8 / BOM / UTF-16 / GBK）、换行符还原、原子写入与回滚、二进制嗅探与图片尺寸、查找替换、大纲抽取与行列换算、会话与最近文件、单实例锁与转发队列、Markdown 相对路径改写、设置序列化容错与字体保留、四套配色 JSON 的可解析性。
+
+## 已知限制
+
+- 未接 LSP / 补全 / 诊断（引擎具备，界面未渲染）
+- 二进制文件按只读文本打开，没有十六进制视图
+- 超过 32 MB 的文本直接拒绝打开，避免一次性解析卡死
+- 查找只做跳转与选中，不在编辑区画高亮块
+- 查找框是 1 行 `Editor`（自带输入法支持），粘贴多行时只按单行匹配
+- Windows 10/11 的「默认应用」由 `UserChoice` 哈希保护，程序不能静默改；右键菜单与「打开方式」列表已注册，双击默认打开仍需在系统设置里选一次 RustOpen
+- PDF 仅渲染前 60 页，超过部分不显示（避免一次性占用大量磁盘）
+- 目录树只看 6 层、最多 4000 项，超出会截断提示
+- 图片 / PDF 用滚轮滚动，尚未做按住拖拽平移
+- 全局热键依赖前台窗口的可访问性信息：资源管理器读窗口标题 / 地址栏，Arke 等第三方管理器读地址栏面包屑与列表选中项；窗口必须在前台，且文件管理器需暴露 UI Automation 树
+- 只在 Windows 上验证过（GPUI 本身跨平台）
+
+## 参与
+
+Issue 和 PR 都欢迎。想改之前先跑 `cargo test`（52 个用例应全绿），界面改动请附一张截图。提问题时附上 Windows 版本、RustOpen 版本和 `%APPDATA%\RustOpen\logs` 里的日志片段。
+
+## 许可
+
+[MIT](LICENSE) © 2026 RustOpen contributors
+
+
+
+
+
+
+
+
+
+

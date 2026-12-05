@@ -1,0 +1,25 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
+*.exe
+*.dll
+*.lib
+*.obj
+*.ilk
+
+# Local editor / IDE
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+
+# Local scratch output (AI-generated drafts, screenshots, temp images)
+dsh-image-gen/
+*.log
+
+# OS junk
+Thumbs.db
+desktop.ini
+.DS_Store

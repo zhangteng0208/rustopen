@@ -1,0 +1,4979 @@
+//! GPUI Kit 版界面：标签 / 工具栏 / 编辑器 / Markdown 与图片预览 / 设置面板。
+//!
+//! 设计原则：
+//! - 编辑器与滚动都由 GPUI Kit 的 `EditorState` 提供（自带行号、折叠、tree-sitter 高亮）；
+//! - 应用自身只负责 chrome（工具栏、标签条、状态栏）与设置；
+//! - 品牌色只用朱红 #D1441A，且只出现在主操作与活动指示上；
+//! - 任何会写盘的操作都必须先确认「这份内容确实能被无损写回」。
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, Instant, SystemTime};
+
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::highlighter::HighlightTheme;
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, TabSize};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::text::markdown;
+use gpui_kit::component::Size;
+use gpui_kit::component::{ActiveTheme, Icon, IndexPath, Sizable, Theme, ThemeMode};
+use gpui_kit::assets::IconName;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+use crate::codetheme;
+use crate::fmt;
+use crate::folder::FolderTree;
+use crate::hotkey::GlobalHotkey;
+use crate::io::{self, Encoding, Eol};
+use crate::fonts;
+use crate::look;
+use crate::outline::{self, OutlineItem};
+use crate::search::SearchState;
+use crate::session::Session;
+use crate::settings::{CodeTheme, ImageBackdrop, Settings, UiTheme};
+use crate::single_instance::Instance;
+
+const ACCENT: u32 = 0xD1441A;
+
+#[derive(Clone, Copy, PartialEq)]
+enum DocKind {
+    Code,
+    Markdown,
+    Image,
+    Pdf,
+}
+
+/// 设置窗口的六个页面。左栏只切换它，正文只构建当前页 —— 一屏最多十几个
+/// 元素，切页不重建其它页的视图树。
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum SettingsPage {
+    #[default]
+    Appearance,
+    Typography,
+    Editor,
+    Preview,
+    Files,
+    Keys,
+}
+
+impl SettingsPage {
+    const ALL: [Self; 6] = [
+        Self::Appearance,
+        Self::Typography,
+        Self::Editor,
+        Self::Preview,
+        Self::Files,
+        Self::Keys,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "外观",
+            Self::Typography => "字体",
+            Self::Editor => "编辑器",
+            Self::Preview => "预览",
+            Self::Files => "文件与会话",
+            Self::Keys => "快捷键",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Appearance => "界面深浅与代码高亮配色",
+            Self::Typography => "代码与界面的字体和字号",
+            Self::Editor => "行号、换行与缩进",
+            Self::Preview => "Markdown 与图片预览",
+            Self::Files => "自动保存、会话恢复与 Windows 集成",
+            Self::Keys => "全部快捷键一览",
+        }
+    }
+}
+
+/// 系统文件对话框：必须在后台线程跑，否则模态消息循环会在 gpui 派发事件时
+/// 重入 `App`，触发 `RefCell already borrowed` 直接终止进程。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DialogKind {
+    OpenFile,
+    OpenFolder,
+    /// 选一个装着 .ttf/.otf 的目录，作为额外字体来源。
+    FontDir,
+    SaveAs(usize),
+}
+
+enum PendingAction {
+    Open(PathBuf),
+    FontDir(PathBuf),
+    SaveAsTo(usize, PathBuf),
+}
+
+struct Doc {
+    path: Option<PathBuf>,
+    /// 去重用的规范化键：小写、正斜杠、去掉 `\\?\` 前缀。
+    key: String,
+    title: String,
+    kind: DocKind,
+    lang: String,
+    editor: Option<Entity<EditorState>>,
+    /// 编辑器的文本快照。`SharedString` 克隆是 O(1)，避免每次按键整篇复制。
+    text: SharedString,
+    dirty: bool,
+    encoding: Encoding,
+    eol: Eol,
+    read_only: bool,
+    /// 磁盘上的文件比内存里的新（外部修改）。
+    stale: bool,
+    zoom: f32,
+    /// 图片 / PDF 视图自己维护的滚动偏移（gpui-component 的 Scrollable 不处理滚轮）。
+    scroll_x: f32,
+    scroll_y: f32,
+    image_size: Option<(u32, u32)>,
+    /// PDF 渲染出的页面（路径, 宽, 高）。
+    pdf_pages: Vec<(PathBuf, u32, u32)>,
+    /// PDF 渲染进度/错误提示。
+    pdf_note: String,
+    chars: usize,
+    lines: usize,
+    outline: Vec<OutlineItem>,
+    mtime: Option<SystemTime>,
+}
+
+impl Doc {
+    fn display_name(&self) -> String {
+        if self.dirty {
+            format!("● {}", self.title)
+        } else {
+            self.title.clone()
+        }
+    }
+
+    /// 图片 / PDF 视图的内容尺寸，用于计算滚动范围。
+    fn content_size(&self) -> (f32, f32) {
+        let zoom = self.zoom.clamp(0.1, 8.0);
+        match self.kind {
+            DocKind::Image => {
+                let (w, h) = self.image_size.unwrap_or((960, 640));
+                (w as f32 * zoom + 48.0, h as f32 * zoom + 48.0)
+            }
+            DocKind::Pdf => {
+                let scale = zoom * 0.55;
+                let mut w = 0.0f32;
+                let mut h = 48.0f32;
+                for (_, pw, ph) in &self.pdf_pages {
+                    w = w.max(*pw as f32 * scale);
+                    h += *ph as f32 * scale + 20.0;
+                }
+                (w + 48.0, h)
+            }
+            DocKind::Code | DocKind::Markdown => (0.0, 0.0),
+        }
+    }
+}
+
+/// 滚轮增量归一成像素：行模式按一行 48px 折算。
+fn wheel_delta(ev: &ScrollEvent) -> (f32, f32) {
+    match ev.delta {
+        ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+        ScrollDelta::Lines(l) => (f32::from(l.x) * 48.0, f32::from(l.y) * 48.0),
+    }
+}
+
+/// 菜单栏当前展开的一级菜单。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Menu {
+    File,
+    Edit,
+    View,
+}
+
+pub struct RustOpenApp {
+    docs: Vec<Doc>,
+    active: usize,
+    settings: Settings,
+    mono_fonts: Vec<String>,
+    /// 设置面板里的字体下拉。等宽字体候选可能有上百个，逐个点 ‹ › 不可用。
+    font_select: Option<Entity<SelectState<Vec<SharedString>>>>,
+    /// 上次同步给下拉的候选快照，避免每帧 set_items。
+    font_select_items: Vec<SharedString>,
+    /// 下拉确认后需要 Window 才能落地的设置变更（apply_theme / sync_editor_options）。
+    settings_apply_pending: bool,
+    /// 从 settings.font_dir 载入、但不在系统字体表里的家族名。
+    extra_fonts: Vec<String>,
+    show_settings: bool,
+    /// 菜单栏展开中的一级菜单；None 表示全部收起。
+    menu: Option<Menu>,
+    /// 设置窗口当前页（左栏选中项）。
+    settings_page: SettingsPage,
+    message: String,
+    message_at: Option<Instant>,
+    preview_open: bool,
+    shell_registered: bool,
+    focus: FocusHandle,
+    session: Session,
+    instance: Option<Instance>,
+    find: SearchState,
+    /// 查找/替换用 1 行 Editor：走 gpui-base 的输入管线，IME 中文才进得来。
+    find_query_input: Entity<EditorState>,
+    find_replace_input: Entity<EditorState>,
+    outline_open: bool,
+    pending_close: bool,
+    pending_close_tab: Option<usize>,
+    pending_open: Vec<PathBuf>,
+    last_autosave: Instant,
+    last_external_check: Instant,
+    /// 左侧目录树；Some 时才显示。
+    folder: Option<FolderTree>,
+    folder_scroll: ScrollHandle,
+    /// 后台 PDF 渲染任务：(文档 key, 结果通道)。
+    pdf_jobs: Vec<(
+        String,
+        std::sync::mpsc::Receiver<Result<crate::pdf::RenderedPdf, String>>,
+    )>,
+    /// 图片 / PDF 视图的可视区尺寸，render 时更新，用于滚动范围与「适应」计算。
+    viewport_w: f32,
+    viewport_h: f32,
+    /// 正在等待结果的文件对话框（后台线程 + 通道）。
+    dialog: Option<(DialogKind, std::sync::mpsc::Receiver<Option<PathBuf>>)>,
+    /// 对话框 / 后台任务产生、需要在 render（有 Window）里执行的动作。
+    pending_actions: Vec<PendingAction>,
+    /// 全局热键：在资源管理器里选中文件后按组合键直接打开。
+    hotkey: Option<GlobalHotkey>,
+    hotkey_tx: Sender<Vec<PathBuf>>,
+    hotkey_rx: Receiver<Vec<PathBuf>>,
+    /// 设置面板正在等待用户按下组合键。
+    capturing_hotkey: bool,
+    _ticker: Task<()>,
+}
+
+impl RustOpenApp {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        files: Vec<PathBuf>,
+        instance: Option<Instance>,
+    ) -> Self {
+        let mut settings = Settings::load();
+        settings.sanitize();
+        let mono_fonts = settings.available_mono_fonts();
+        let preview_open = settings.preview_open;
+        let outline_open = settings.outline_open;
+        let session = Session::load();
+        let find_query_input = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx);
+            state.set_line_number(false, window, cx);
+            state.set_soft_wrap(true, window, cx);
+            state.set_searchable(false, cx);
+            state.set_tab_size(
+                TabSize {
+                    tab_size: 2,
+                    hard_tabs: false,
+                },
+                cx,
+            );
+            state
+        });
+        let find_replace_input = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx);
+            state.set_line_number(false, window, cx);
+            state.set_soft_wrap(true, window, cx);
+            state.set_searchable(false, cx);
+            state.set_tab_size(
+                TabSize {
+                    tab_size: 2,
+                    hard_tabs: false,
+                },
+                cx,
+            );
+            state
+        });
+
+        let (hotkey_tx, hotkey_rx) = std::sync::mpsc::channel::<Vec<PathBuf>>();
+        let hotkey = if settings.hotkey.is_empty() {
+            None
+        } else {
+            match GlobalHotkey::start(&settings.hotkey, hotkey_tx.clone()) {
+                Ok(h) => {
+                    crate::logging::info(&format!("全局热键已注册：{}", settings.hotkey));
+                    Some(h)
+                }
+                Err(err) => {
+                    crate::logging::warn(&format!("全局热键注册失败：{err}"));
+                    None
+                }
+            }
+        };
+
+        let mut app = Self {
+            docs: Vec::new(),
+            active: 0,
+            settings,
+            mono_fonts,
+            font_select: None,
+            font_select_items: Vec::new(),
+            settings_apply_pending: false,
+            extra_fonts: Vec::new(),
+            show_settings: false,
+            menu: None,
+            settings_page: SettingsPage::default(),
+            message: String::new(),
+            message_at: None,
+            preview_open,
+            shell_registered: crate::shellmenu::is_registered(),
+            focus: cx.focus_handle(),
+            session,
+            instance,
+            find: SearchState::default(),
+            find_query_input,
+            find_replace_input,
+            outline_open,
+            pending_close: false,
+            pending_close_tab: None,
+            pending_open: Vec::new(),
+            last_autosave: Instant::now(),
+            last_external_check: Instant::now(),
+            folder: None,
+            folder_scroll: ScrollHandle::new(),
+            pdf_jobs: Vec::new(),
+            viewport_w: 0.0,
+            viewport_h: 0.0,
+            dialog: None,
+            pending_actions: Vec::new(),
+            hotkey,
+            hotkey_tx,
+            hotkey_rx,
+            capturing_hotkey: false,
+            _ticker: Task::ready(()),
+        };
+
+        // 字体目录先载入，后面建编辑器时家族名才解析得到。
+        app.apply_font_dir(cx);
+        app.apply_theme(window, cx);
+
+        // 关闭窗口前先问一句：三份没保存的内容比一个「秒退」重要得多。
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |app, cx| app.request_close(window, cx))
+                .unwrap_or(true)
+        });
+
+        let query_input = app.find_query_input.clone();
+        cx.subscribe(&query_input, |app, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => app.sync_find_query(cx),
+            InputEvent::PressEnter { shift, .. } => app.find_nav(!*shift, cx),
+            _ => {}
+        })
+        .detach();
+        let replace_input = app.find_replace_input.clone();
+        cx.subscribe(&replace_input, |app, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                app.sync_find_replacement(cx);
+            }
+        })
+        .detach();
+
+        if files.is_empty() {
+            let restored: Vec<PathBuf> = if app.settings.restore_session {
+                app.session
+                    .open
+                    .iter()
+                    .filter(|p| p.is_file())
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if restored.is_empty() {
+                app.new_blank(window, cx);
+            } else {
+                for file in restored {
+                    app.open_path(&file, window, cx);
+                }
+            }
+        } else {
+            for file in files {
+                app.open_path(&file, window, cx);
+            }
+            if app.docs.is_empty() {
+                app.new_blank(window, cx);
+            }
+        }
+        app.sync_session();
+        app.start_ticker(cx);
+        app
+    }
+
+    fn start_ticker(&mut self, cx: &mut Context<Self>) {
+        self._ticker = cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(700))
+                .await;
+            if this.update(cx, |app, cx| app.tick(cx)).is_err() {
+                break;
+            }
+        });
+    }
+
+    /// 把 settings.font_dir 里的字体交给 GPUI 字体库。
+    ///
+    /// 系统没装这些字体时注册表里查不到，只能读文件字节；
+    /// dd_fonts 之后新出现的家族名就是这批字体，记下来供设置面板切用。
+    fn apply_font_dir(&mut self, cx: &mut Context<Self>) {
+        self.extra_fonts.clear();
+        let dir = self.settings.font_dir.trim().to_string();
+        if dir.is_empty() {
+            self.refresh_mono_fonts(cx);
+            return;
+        }
+
+        let paths = fonts::files(std::path::Path::new(&dir));
+        if paths.is_empty() {
+            crate::logging::warn(&format!("字体目录里没有可用的 .ttf/.otf：{dir}"));
+            self.refresh_mono_fonts(cx);
+            return;
+        }
+
+        let before: std::collections::HashSet<String> = cx
+            .text_system()
+            .all_font_names()
+            .into_iter()
+            .collect();
+
+        let mut fonts = Vec::new();
+        let mut families = Vec::new();
+        for path in &paths {
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    if let Some(name) = fonts::family_name(&bytes) {
+                        if !families.iter().any(|f: &String| f.eq_ignore_ascii_case(&name)) {
+                            families.push(name);
+                        }
+                    }
+                    // DirectWrite 的内存字体引用不复制数据：缓冲一旦释放，
+                    // 字体文件就失效（选择时静默回退到系统字体）。这里故意
+                    // 泄漏成 &'static [u8]，让字体在整个进程生命周期内有效。
+                    let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+                    fonts.push(std::borrow::Cow::Borrowed(leaked));
+                }
+                Err(error) => crate::logging::warn(&format!("读取字体失败 {}：{error}", path.display())),
+            }
+        }
+        if fonts.is_empty() {
+            self.refresh_mono_fonts(cx);
+            return;
+        }
+
+        match cx.text_system().add_fonts(fonts) {
+            Ok(()) => {
+                // 系统字体表不一定把新加的家族列出来，先用自己解析的名字兜底。
+                self.extra_fonts = cx
+                    .text_system()
+                    .all_font_names()
+                    .into_iter()
+                    .filter(|name| !before.contains(name))
+                    .collect();
+                for family in families {
+                    if !self
+                        .extra_fonts
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(&family))
+                    {
+                        self.extra_fonts.push(family);
+                    }
+                }
+                crate::logging::info(&format!(
+                    "已载入字体目录 {dir}：{}",
+                    self.extra_fonts.join(", ")
+                ));
+            }
+            Err(error) => {
+                crate::logging::warn(&format!("载入字体失败：{error}"));
+                self.notify_message(format!("载入字体失败：{error}"), cx);
+            }
+        }
+        self.refresh_mono_fonts(cx);
+    }
+
+    /// 系统等宽字体 + 字体目录里的家族，去重后作为字体选择列表。
+    fn refresh_mono_fonts(&mut self, cx: &mut Context<Self>) {
+        let mut list = self.settings.available_mono_fonts();
+        for family in &self.extra_fonts {
+            if !list.iter().any(|f| f.eq_ignore_ascii_case(family)) {
+                list.push(family.clone());
+            }
+        }
+        self.mono_fonts = list;
+        cx.notify();
+    }
+
+    /// 懒建 / 增量同步设置面板里的等宽字体下拉。
+    ///
+    /// 候选列表来自 `mono_fonts`（系统字体 + 字体目录里认出来的），它会在
+    /// 「重新扫描」后变化；`settings.mono_font` 也可能被配置文件手改或
+    /// 「恢复本页默认」改掉。两条路径都在这里对齐到同一个下拉状态上。
+    fn sync_font_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items: Vec<SharedString> = self
+            .mono_fonts
+            .iter()
+            .cloned()
+            .map(SharedString::from)
+            .collect();
+        let current = SharedString::from(self.settings.mono_font.clone());
+
+        match self.font_select.clone() {
+            Some(state) => {
+                if self.font_select_items != items {
+                    state.update(cx, |state, cx| {
+                        state.set_items(items.clone(), window, cx);
+                    });
+                    self.font_select_items = items;
+                }
+                if state.read(cx).selected_value() != Some(&current) {
+                    state.update(cx, |state, cx| {
+                        state.set_selected_value(&current, window, cx);
+                    });
+                }
+            }
+            None => {
+                let index = items
+                    .iter()
+                    .position(|font| font == &current)
+                    .map(IndexPath::new);
+                let initial = items.clone();
+                let state = cx.new(|cx| {
+                    SelectState::new(initial, index, window, cx).searchable(true)
+                });
+                cx.subscribe(
+                    &state,
+                    |app, _, event: &SelectEvent<Vec<SharedString>>, cx| {
+                        if let SelectEvent::Confirm(Some(font)) = event {
+                            let font = font.to_string();
+                            if app.settings.mono_font != font {
+                                app.settings.mono_font = font;
+                                // 回调里没有 Window，主题与编辑器选项留到下一次 render。
+                                app.settings_apply_pending = true;
+                                cx.notify();
+                            }
+                        }
+                    },
+                )
+                .detach();
+                self.font_select = Some(state);
+                self.font_select_items = items;
+            }
+        }
+
+        if std::mem::take(&mut self.settings_apply_pending) {
+            self.update_settings(window, cx);
+        }
+    }
+
+    /// 只把当前页涉及的字段恢复成出厂值，其它页不动。
+    fn reset_settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let defaults = Settings::default();
+        match self.settings_page {
+            SettingsPage::Appearance => {
+                self.settings.ui_theme = defaults.ui_theme;
+                self.settings.code_theme = defaults.code_theme;
+            }
+            SettingsPage::Typography => {
+                self.settings.mono_font = defaults.mono_font;
+                self.settings.mono_size = defaults.mono_size;
+                self.settings.ui_font = defaults.ui_font;
+                self.settings.ui_size = defaults.ui_size;
+                self.settings.font_dir = defaults.font_dir;
+                self.extra_fonts.clear();
+                self.apply_font_dir(cx);
+            }
+            SettingsPage::Editor => {
+                self.settings.show_line_numbers = defaults.show_line_numbers;
+                self.settings.wrap = defaults.wrap;
+                self.settings.show_whitespace = defaults.show_whitespace;
+                self.settings.outline_open = defaults.outline_open;
+                self.settings.tab_size = defaults.tab_size;
+            }
+            SettingsPage::Preview => {
+                self.settings.preview_open = defaults.preview_open;
+                self.settings.image_backdrop = defaults.image_backdrop;
+                self.settings.preview_width = defaults.preview_width;
+            }
+            SettingsPage::Files => {
+                self.settings.autosave_seconds = defaults.autosave_seconds;
+                self.settings.auto_reload = defaults.auto_reload;
+                self.settings.restore_session = defaults.restore_session;
+            }
+            SettingsPage::Keys => {}
+        }
+        self.update_settings(window, cx);
+        self.notify_message(format!("已恢复「{}」的默认值", self.settings_page.label()), cx);
+        cx.notify();
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+
+        if let Some(instance) = &self.instance {
+            for path in instance.take_pending() {
+                self.pending_open.push(path);
+                changed = true;
+            }
+        }
+
+        // 全局热键：资源管理器里选中的文件直接排进待打开队列。
+        while let Ok(paths) = self.hotkey_rx.try_recv() {
+            for path in paths {
+                self.pending_open.push(path);
+                changed = true;
+            }
+        }
+
+        if self.settings.autosave_seconds > 0
+            && self.last_autosave.elapsed()
+                >= Duration::from_secs(self.settings.autosave_seconds as u64)
+        {
+            self.last_autosave = Instant::now();
+            for index in 0..self.docs.len() {
+                if self.docs[index].dirty && self.docs[index].path.is_some() {
+                    self.save_doc(index, cx);
+                    changed = true;
+                }
+            }
+        }
+
+        if self.settings.auto_reload && self.last_external_check.elapsed() >= Duration::from_secs(2)
+        {
+            self.last_external_check = Instant::now();
+            for doc in &mut self.docs {
+                let Some(path) = &doc.path else { continue };
+                if doc.dirty {
+                    continue;
+                }
+                let Some(mtime) = io::modified(path) else {
+                    continue;
+                };
+                if doc.mtime.is_some_and(|known| mtime > known) {
+                    doc.stale = true;
+                    changed = true;
+                }
+            }
+        }
+
+        if !self.pdf_jobs.is_empty() {
+            let mut pending = Vec::new();
+            for (key, receiver) in self.pdf_jobs.drain(..) {
+                match receiver.try_recv() {
+                    Ok(Ok(rendered)) => {
+                        if let Some(doc) = self.docs.iter_mut().find(|d| d.key == key) {
+                            doc.pdf_note = if rendered.truncated() {
+                                format!(
+                                    "仅渲染前 {} 页（共 {} 页）",
+                                    rendered.pages.len(),
+                                    rendered.page_count
+                                )
+                            } else {
+                                String::new()
+                            };
+                            doc.pdf_pages = rendered.pages;
+                        }
+                        changed = true;
+                    }
+                    Ok(Err(err)) => {
+                        if let Some(doc) = self.docs.iter_mut().find(|d| d.key == key) {
+                            doc.pdf_note = format!("PDF 渲染失败：{err}");
+                        }
+                        changed = true;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => pending.push((key, receiver)),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        changed = true;
+                    }
+                }
+            }
+            self.pdf_jobs = pending;
+        }
+
+        if let Some((kind, receiver)) = self.dialog.take() {
+            match receiver.try_recv() {
+                Ok(Some(path)) => {
+                    match kind {
+                        DialogKind::OpenFile | DialogKind::OpenFolder => {
+                            self.pending_actions.push(PendingAction::Open(path));
+                        }
+                        DialogKind::FontDir => {
+                            self.pending_actions.push(PendingAction::FontDir(path));
+                        }
+                        DialogKind::SaveAs(index) => {
+                            self.pending_actions
+                                .push(PendingAction::SaveAsTo(index, path));
+                        }
+                    }
+                    changed = true;
+                }
+                Ok(None) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.dialog = Some((kind, receiver));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if !self.pending_actions.is_empty() {
+            changed = true;
+        }
+
+        if self
+            .message_at
+            .is_some_and(|at| at.elapsed() > Duration::from_secs(6))
+        {
+            self.message.clear();
+            self.message_at = None;
+            changed = true;
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    // ---------------------------------------------------------------- 主题
+
+    fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dark = self.settings.ui_theme == UiTheme::Dark;
+        let mode = if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        Theme::change(mode, Some(window), cx);
+
+        // 先用一套中性灰阶覆盖整块色板，再只把强调色钉在朱红上。
+        // 走 `Theme::update` 而不是 `global_mut`，否则 colors / tokens / base
+        // 三份拷贝会各走各的（滚动条、画布背景会留在旧配色）。
+        Theme::update(cx, |theme| {
+            look::apply(theme, dark);
+
+            theme.mono_font_family = self.settings.mono_font.clone().into();
+            theme.mono_font_size = px(self.settings.mono_size);
+            theme.font_family = self.settings.ui_font.clone().into();
+            theme.font_size = px(self.settings.ui_size);
+
+            let accent: Hsla = rgb(ACCENT).into();
+            let accent_hover: Hsla = if dark {
+                rgb(0xB93A16).into()
+            } else {
+                rgb(0xB93A14).into()
+            };
+            let accent_active: Hsla = rgb(0xA3330F).into();
+            let on_accent: Hsla = rgb(0xFFFFFF).into();
+
+            theme.colors.accent = accent;
+            theme.colors.accent_foreground = on_accent;
+            theme.colors.caret = accent;
+            theme.colors.primary = accent;
+            theme.colors.primary_foreground = on_accent;
+            theme.colors.primary_hover = accent_hover;
+            theme.colors.primary_active = accent_active;
+            theme.colors.button_primary = accent;
+            theme.colors.button_primary_hover = accent_hover;
+            theme.colors.button_primary_active = accent_active;
+            theme.colors.button_primary_foreground = on_accent;
+            theme.colors.ring = accent;
+            theme.colors.link = accent;
+            theme.colors.link_hover = accent_hover;
+            // 选区只是强调色的淡淡一层，不抢文字。
+            theme.colors.selection = Hsla {
+                a: if dark { 0.28 } else { 0.16 },
+                ..accent
+            };
+
+            let json = codetheme::theme_json(self.settings.code_theme, dark);
+            if let Ok(highlight) = serde_json::from_str::<HighlightTheme>(&json) {
+                theme.highlight_theme = std::sync::Arc::new(highlight);
+            }
+        });
+
+        // 原生标题栏默认永远是浅色，深色主题下会顶上一条白边。
+        // GPUI 不管这块，需要自己叫 DWM 打开沉浸式深色。
+        sync_native_chrome(window, dark);
+    }
+
+    fn update_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.sanitize();
+        if let Err(err) = self.settings.save() {
+            self.notify_message(format!("设置保存失败：{err}"), cx);
+        }
+        self.apply_theme(window, cx);
+        self.sync_editor_options(window, cx);
+        self.outline_open = self.settings.outline_open;
+        cx.notify();
+    }
+
+    fn sync_editor_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let numbers = self.settings.show_line_numbers;
+        let wrap = self.settings.wrap;
+        let whitespace = self.settings.show_whitespace;
+        let tab_size = self.settings.tab_size;
+        for doc in &self.docs {
+            if let Some(editor) = &doc.editor {
+                editor.update(cx, |state, cx| {
+                    state.set_line_number(numbers, window, cx);
+                    state.set_soft_wrap(wrap, window, cx);
+                    state.set_show_whitespaces(whitespace, window, cx);
+                    state.set_tab_size(
+                        TabSize {
+                            tab_size,
+                            hard_tabs: false,
+                        },
+                        cx,
+                    );
+                });
+            }
+        }
+    }
+
+    fn notify_message(&mut self, text: String, cx: &mut Context<Self>) {
+        self.message = text;
+        self.message_at = Some(Instant::now());
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------- 文档
+
+    fn language_for(path: &Path) -> &'static str {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        // 有些文件没有点，扩展名直接粘在名字末尾（`综合体检-税务风险通用版json`），
+        // 没有扩展名时取名字结尾的字母串再试一次。
+        let ext = if ext.is_empty() {
+            trailing_letters(&name)
+        } else {
+            ext
+        };
+        match ext.as_str() {
+            "rs" => "rust",
+            "py" | "pyw" => "python",
+            "js" | "mjs" | "cjs" | "jsx" => "javascript",
+            "ts" | "tsx" | "mts" | "cts" => "typescript",
+            "json" | "jsonc" => "json",
+            "toml" => "toml",
+            "yaml" | "yml" => "yaml",
+            "md" | "markdown" | "mdx" => "markdown",
+            "html" | "htm" | "xhtml" => "html",
+            "css" | "scss" | "less" => "css",
+            "sh" | "bash" | "zsh" | "fish" | "ps1" => "bash",
+            "c" | "h" => "c",
+            "cc" | "cpp" | "cxx" | "hpp" | "hxx" => "cpp",
+            "cs" => "csharp",
+            "go" => "go",
+            "java" => "java",
+            "lua" => "lua",
+            "sql" => "sql",
+            "mk" => "make",
+            "cmake" => "cmake",
+            "diff" | "patch" => "diff",
+            "proto" => "proto",
+            _ if name == "makefile" || name == "dockerfile" => "text",
+            _ => "text",
+        }
+    }
+
+    fn is_image(path: &Path) -> bool {
+        matches!(
+            path.extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+        )
+    }
+
+    fn is_pdf(path: &Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+    }
+
+    /// 规范化路径：既能去重（`.\a.txt` 与 `a.txt` 是同一个文件），又不拿来当
+    /// 显示名（`\\?\E:\...` 太丑）。
+    fn canonical_key(path: &Path) -> String {
+        let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let text = absolute.to_string_lossy().replace('\\', "/");
+        text.strip_prefix("//?/")
+            .unwrap_or(&text)
+            .to_ascii_lowercase()
+    }
+
+    fn make_editor(
+        &mut self,
+        text: &str,
+        lang: &str,
+        read_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<EditorState> {
+        let text = text.to_string();
+        let numbers = self.settings.show_line_numbers;
+        let wrap = self.settings.wrap;
+        let whitespace = self.settings.show_whitespace;
+        let tab_size = self.settings.tab_size;
+        let editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx);
+            state.set_value(text, window, cx);
+            state.set_line_number(numbers, window, cx);
+            state.set_soft_wrap(wrap, window, cx);
+            state.set_show_whitespaces(whitespace, window, cx);
+            state.set_tab_size(
+                TabSize {
+                    tab_size,
+                    hard_tabs: false,
+                },
+                cx,
+            );
+            state.set_readonly(read_only, cx);
+            state.set_folding(true, window, cx);
+            // 编辑器自带一套内置查找面板（绑了 ctrl-f），面板只有计数和几个
+            // 无标签小按钮，和我们的查找栏重复。关掉后 ctrl-f 会冒泡到根节点，
+            // 由 handle_shortcut 打开真正可用的查找栏。
+            state.set_searchable(false, cx);
+            state.language(lang)
+        });
+
+        cx.subscribe(
+            &editor,
+            |this: &mut Self, editor, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.on_edited(editor.entity_id(), cx);
+                }
+            },
+        )
+        .detach();
+
+        editor
+    }
+
+    fn new_blank(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = "text";
+        let editor = self.make_editor("", lang, false, window, cx);
+        let title = next_untitled_title(self.docs.iter().map(|d| d.title.as_str()));
+        self.docs.push(Doc {
+            path: None,
+            key: String::new(),
+            title,
+            kind: DocKind::Code,
+            lang: lang.to_string(),
+            editor: Some(editor.clone()),
+            text: SharedString::default(),
+            dirty: false,
+            encoding: Encoding::Utf8,
+            eol: Eol::Lf,
+            read_only: false,
+            stale: false,
+            zoom: 1.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            pdf_pages: Vec::new(),
+            pdf_note: String::new(),
+            image_size: None,
+            chars: 0,
+            lines: 1,
+            outline: Vec::new(),
+            mtime: None,
+        });
+        self.active = self.docs.len() - 1;
+        let handle = editor.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        self.sync_session();
+        cx.notify();
+    }
+
+    fn open_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let key = Self::canonical_key(path);
+        if let Some(existing) = self
+            .docs
+            .iter()
+            .position(|d| !d.key.is_empty() && d.key == key)
+        {
+            self.active = existing;
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
+
+        if !path.exists() {
+            self.notify_message(format!("文件不存在：{}", path.display()), cx);
+            return;
+        }
+
+        // 拖进来/命令行给的是目录：当作工作区展开，不占标签。
+        if path.is_dir() {
+            self.open_folder(path, cx);
+            return;
+        }
+
+        let title = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        let lang = Self::language_for(path).to_string();
+        let mtime = io::modified(path);
+
+        if Self::is_pdf(path) {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let target = path.to_path_buf();
+            // WinRT 的 PDF 渲染是同步阻塞的，放后台线程，UI 靠 tick 轮询结果。
+            std::thread::spawn(move || {
+                let result = crate::pdf::render(&target);
+                let _ = sender.send(result);
+            });
+            self.docs.push(Doc {
+                path: Some(path.to_path_buf()),
+                key: key.clone(),
+                title,
+                kind: DocKind::Pdf,
+                lang,
+                editor: None,
+                text: SharedString::default(),
+                dirty: false,
+                encoding: Encoding::Utf8,
+                eol: Eol::Lf,
+                read_only: true,
+                stale: false,
+                zoom: 1.0,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                image_size: None,
+                pdf_pages: Vec::new(),
+                pdf_note: "正在渲染 PDF…".to_string(),
+                chars: 0,
+                lines: 0,
+                outline: Vec::new(),
+                mtime,
+            });
+            self.active = self.docs.len() - 1;
+            self.pdf_jobs.push((key, receiver));
+            self.session.push_recent(path);
+            self.sync_session();
+            self.notify_message(format!("正在渲染 PDF：{}", path.display()), cx);
+            return;
+        }
+
+        if Self::is_image(path) {
+            let bytes = std::fs::read(path).unwrap_or_default();
+            self.docs.push(Doc {
+                path: Some(path.to_path_buf()),
+                key,
+                title,
+                kind: DocKind::Image,
+                lang,
+                editor: None,
+                text: SharedString::default(),
+                dirty: false,
+                encoding: Encoding::Utf8,
+                eol: Eol::Lf,
+                read_only: true,
+                stale: false,
+                zoom: 1.0,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                pdf_pages: Vec::new(),
+                pdf_note: String::new(),
+                image_size: io::image_dimensions(&bytes),
+                chars: 0,
+                lines: 0,
+                outline: Vec::new(),
+                mtime,
+            });
+            self.active = self.docs.len() - 1;
+            self.session.push_recent(path);
+            self.sync_session();
+            self.notify_message(format!("图片预览：{}", path.display()), cx);
+            return;
+        }
+
+        let decoded = match io::read_text(path) {
+            Ok(text) => text,
+            Err(err) => {
+                self.notify_message(format!("打开失败：{err}"), cx);
+                return;
+            }
+        };
+        let binary = {
+            use std::io::Read as _;
+            std::fs::File::open(path)
+                .ok()
+                .and_then(|mut file| {
+                    let mut buf = [0u8; 8192];
+                    file.read(&mut buf)
+                        .ok()
+                        .map(|read| io::looks_binary(&buf[..read]))
+                })
+                .unwrap_or(false)
+        };
+        let kind = if lang == "markdown" {
+            DocKind::Markdown
+        } else {
+            DocKind::Code
+        };
+        if kind == DocKind::Markdown {
+            self.preview_open = true;
+        }
+        let read_only = decoded.read_only() || binary;
+        let editor = self.make_editor(&decoded.text, &lang, read_only, window, cx);
+        let chars = decoded.text.chars().count();
+        let lines = decoded.text.lines().count().max(1);
+        let outline = if self.outline_open {
+            outline::outline_for(&lang, &decoded.text)
+        } else {
+            Vec::new()
+        };
+
+        self.docs.push(Doc {
+            path: Some(path.to_path_buf()),
+            key,
+            title,
+            kind,
+            lang,
+            editor: Some(editor.clone()),
+            text: SharedString::from(decoded.text),
+            dirty: false,
+            encoding: decoded.encoding,
+            eol: decoded.eol,
+            read_only,
+            stale: false,
+            zoom: 1.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            pdf_pages: Vec::new(),
+            pdf_note: String::new(),
+            image_size: None,
+            chars,
+            lines,
+            outline,
+            mtime,
+        });
+        self.active = self.docs.len() - 1;
+        self.session.push_recent(path);
+        self.sync_session();
+        let handle = editor.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        // 提示只说文件名：整条路径会把浮层撑得很宽，还压住正文。
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        let mut note = format!("已打开 {name}");
+        if read_only {
+            note.push_str("（编码无法无损还原，已按只读打开）");
+        }
+        self.notify_message(note, cx);
+    }
+
+    fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get(self.active) else {
+            return;
+        };
+        if let Some(editor) = &doc.editor {
+            let handle = editor.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+    }
+
+    fn on_edited(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .docs
+            .iter()
+            .position(|d| d.editor.as_ref().map(|e| e.entity_id()) == Some(id))
+        else {
+            return;
+        };
+        let Some(editor) = self.docs[index].editor.clone() else {
+            return;
+        };
+        let snapshot = editor.read(cx).value();
+        let chars = snapshot.chars().count();
+        let lines = snapshot.lines().count().max(1);
+        let doc = &mut self.docs[index];
+        doc.text = snapshot;
+        doc.dirty = true;
+        doc.chars = chars;
+        doc.lines = lines;
+        if self.outline_open {
+            let lang = doc.lang.clone();
+            doc.outline = outline::outline_for(&lang, &doc.text);
+        }
+        if self.find.open {
+            let hay = self.docs[index].text.to_string();
+            self.find.refresh(&hay);
+        }
+        self.sync_session();
+        cx.notify();
+    }
+
+    /// 把当前标签写回磁盘。返回是否真的写成功。
+    fn save_doc(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let Some(doc) = self.docs.get(index) else {
+            return false;
+        };
+        if doc.kind == DocKind::Image {
+            self.notify_message("图片是只读预览，不会写回文件".to_string(), cx);
+            return false;
+        }
+        if doc.read_only {
+            self.notify_message(
+                "这份文件按只读打开：编码无法无损还原，禁止覆盖原文件".to_string(),
+                cx,
+            );
+            return false;
+        }
+        let Some(path) = doc.path.clone() else {
+            self.notify_message("尚未选择保存位置：请用「另存为」".to_string(), cx);
+            return false;
+        };
+
+        let bytes = io::encode(&doc.text, doc.encoding, doc.eol);
+        match io::atomic_write(&path, &bytes) {
+            Ok(()) => {
+                let mtime = io::modified(&path);
+                if let Some(doc) = self.docs.get_mut(index) {
+                    doc.dirty = false;
+                    doc.stale = false;
+                    doc.mtime = mtime;
+                }
+                self.session.push_recent(&path);
+                self.sync_session();
+                self.notify_message(format!("已保存 {}", path.display()), cx);
+                true
+            }
+            Err(err) => {
+                self.notify_message(format!("保存失败：{err}"), cx);
+                false
+            }
+        }
+    }
+
+    fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.active;
+        if self.docs.get(index).is_some_and(|d| d.path.is_none()) {
+            self.save_as(index, window, cx);
+            return;
+        }
+        self.save_doc(index, cx);
+    }
+
+    /// 在后台线程弹系统对话框：结果的接收交给 ticker，真正的打开 / 保存放在 render。
+    fn start_dialog(
+        &mut self,
+        kind: DialogKind,
+        start_dir: Option<PathBuf>,
+        file_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog.is_some() {
+            self.notify_message("已有选择对话框在等待操作".to_string(), cx);
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new();
+            if let Some(dir) = start_dir.filter(|dir| dir.is_dir()) {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(name) = file_name {
+                dialog = dialog.set_file_name(name);
+            }
+            let picked = match kind {
+                DialogKind::OpenFolder | DialogKind::FontDir => dialog.pick_folder(),
+                DialogKind::OpenFile => dialog.pick_file(),
+                DialogKind::SaveAs(_) => dialog.save_file(),
+            };
+            let _ = tx.send(picked);
+        });
+        self.dialog = Some((kind, rx));
+        cx.notify();
+    }
+
+    fn choose_font_dir(&mut self, cx: &mut Context<Self>) {
+        let dir = if self.settings.font_dir.trim().is_empty() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(self.settings.font_dir.clone()))
+        };
+        self.start_dialog(DialogKind::FontDir, dir, None, cx);
+    }
+
+    fn choose_open(&mut self, cx: &mut Context<Self>) {
+        let dir =
+            (!self.settings.last_dir.is_empty()).then(|| PathBuf::from(&self.settings.last_dir));
+        self.start_dialog(DialogKind::OpenFile, dir, None, cx);
+    }
+
+    fn choose_folder(&mut self, cx: &mut Context<Self>) {
+        let dir =
+            (!self.settings.last_dir.is_empty()).then(|| PathBuf::from(&self.settings.last_dir));
+        self.start_dialog(DialogKind::OpenFolder, dir, None, cx);
+    }
+
+    fn save_as(&mut self, index: usize, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get(index) else {
+            return;
+        };
+        if doc.kind == DocKind::Image {
+            self.notify_message("图片不能另存为文本".to_string(), cx);
+            return;
+        }
+        let start_dir = doc
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                (!self.settings.last_dir.is_empty()).then(|| PathBuf::from(&self.settings.last_dir))
+            });
+        let file_name = Some(doc.title.clone());
+        self.start_dialog(DialogKind::SaveAs(index), start_dir, file_name, cx);
+    }
+
+    fn save_doc_to(
+        &mut self,
+        index: usize,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.docs.get(index) else {
+            return;
+        };
+        let path = path.to_path_buf();
+        let new_lang = Self::language_for(&path).to_string();
+        let text = doc.text.to_string();
+        let encoding = doc.encoding;
+        let eol = doc.eol;
+        let bytes = io::encode(&text, encoding, eol);
+        if let Err(err) = io::atomic_write(&path, &bytes) {
+            self.notify_message(format!("保存失败：{err}"), cx);
+            return;
+        }
+
+        let title = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let key = Self::canonical_key(&path);
+        let mtime = io::modified(&path);
+        let lang_changed = self.docs[index].lang != new_lang;
+        {
+            let doc = &mut self.docs[index];
+            doc.path = Some(path.clone());
+            doc.key = key;
+            doc.title = title;
+            doc.lang = new_lang.clone();
+            doc.dirty = false;
+            doc.stale = false;
+            doc.mtime = mtime;
+            doc.kind = if new_lang == "markdown" {
+                DocKind::Markdown
+            } else {
+                DocKind::Code
+            };
+        }
+        if lang_changed {
+            // 换语言 = 换语法树，只能重建 EditorState；文本原样带过去。
+            let read_only = self.docs[index].read_only;
+            let editor = self.make_editor(&text, &new_lang, read_only, window, cx);
+            self.docs[index].editor = Some(editor);
+        }
+        self.settings.last_dir = path
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let _ = self.settings.save();
+        self.session.push_recent(&path);
+        self.sync_session();
+        self.notify_message(format!("已保存 {}", path.display()), cx);
+        self.focus_active(window, cx);
+    }
+
+    fn reload_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.active;
+        let Some(doc) = self.docs.get(index) else {
+            return;
+        };
+        let Some(path) = doc.path.clone() else { return };
+        if doc.dirty {
+            self.notify_message("文件有未保存的修改，先保存再重新载入".to_string(), cx);
+            return;
+        }
+        let Ok(decoded) = io::read_text(&path) else {
+            self.notify_message("重新载入失败".to_string(), cx);
+            return;
+        };
+        let read_only = decoded.read_only();
+        let lang = self.docs[index].lang.clone();
+        let editor = self.make_editor(&decoded.text, &lang, read_only, window, cx);
+        let chars = decoded.text.chars().count();
+        let lines = decoded.text.lines().count().max(1);
+        let outline = if self.outline_open {
+            outline::outline_for(&lang, &decoded.text)
+        } else {
+            Vec::new()
+        };
+        let mtime = io::modified(&path);
+        let doc = &mut self.docs[index];
+        doc.editor = Some(editor);
+        doc.text = SharedString::from(decoded.text);
+        doc.encoding = decoded.encoding;
+        doc.eol = decoded.eol;
+        doc.read_only = read_only;
+        doc.stale = false;
+        doc.mtime = mtime;
+        doc.chars = chars;
+        doc.lines = lines;
+        doc.outline = outline;
+        self.notify_message("已重新载入".to_string(), cx);
+        self.focus_active(window, cx);
+    }
+
+    fn request_close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.docs.len() {
+            return;
+        }
+        if self.docs[index].dirty {
+            self.pending_close_tab = Some(index);
+            cx.notify();
+            return;
+        }
+        self.close_tab_now(index, cx);
+    }
+
+    fn close_tab_now(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.docs.len() {
+            return;
+        }
+        self.docs.remove(index);
+        if self.docs.is_empty() {
+            self.active = 0;
+            self.session.clear_open();
+            let _ = self.session.save();
+            cx.notify();
+            return;
+        }
+        if self.active >= self.docs.len() {
+            self.active = self.docs.len() - 1;
+        } else if index < self.active {
+            self.active -= 1;
+        }
+        self.sync_session();
+        cx.notify();
+    }
+
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let dirty: Vec<usize> = self
+            .docs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.dirty)
+            .map(|(i, _)| i)
+            .collect();
+        if dirty.is_empty() {
+            self.sync_session();
+            let _ = self.session.save();
+            return true;
+        }
+        self.pending_close = true;
+        let _ = window;
+        cx.notify();
+        false
+    }
+
+    fn save_all_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let untitled = self.docs.iter().any(|d| d.dirty && d.path.is_none());
+        if untitled {
+            self.notify_message("有未命名文档：请先「另存为」再退出".to_string(), cx);
+            return;
+        }
+        for index in 0..self.docs.len() {
+            if self.docs[index].dirty && !self.save_doc(index, cx) {
+                return;
+            }
+        }
+        self.pending_close = false;
+        self.sync_session();
+        let _ = self.session.save();
+        window.remove_window();
+    }
+
+    fn discard_all_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for doc in &mut self.docs {
+            doc.dirty = false;
+        }
+        self.pending_close = false;
+        self.sync_session();
+        let _ = self.session.save();
+        let _ = cx;
+        window.remove_window();
+    }
+
+    // ---------------------------------------------------------------- 查找
+
+    fn active_text(&self) -> Option<String> {
+        self.docs.get(self.active).map(|d| d.text.to_string())
+    }
+
+    fn open_find(&mut self, with_replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.open = true;
+        self.find.replace_visible = with_replace;
+        // 查找面板开着时活动编辑器置为只读，避免鼠标点回文档后字符漏进正文。
+        self.sync_readonly_mode(cx);
+        // 光标停在编辑器里时，把选中的单词直接带进查找框。
+        if self.find.query.is_empty() {
+            if let Some(snippet) = self.selected_snippet(cx) {
+                self.find.query = snippet;
+            }
+        }
+        let query = self.find.query.clone();
+        let hay = self.active_text().unwrap_or_default();
+        self.find.refresh(&hay);
+        // 查找框是 1 行 Editor，自带 gpui-base 的输入管线，聚焦后中文输入法也能用。
+        // 焦点与取值放到事件派发之后再执行：直接在当前窗口事件里更新实体，
+        // 会和外层 dispatch_event 持有的 App 借用冲突（async_context.rs:66 panic）。
+        cx.defer_in(window, move |this, window, cx| {
+            let input = this.find_query_input.clone();
+            input.update(cx, |state, cx| {
+                state.set_value(query, window, cx);
+                state.focus(window, cx);
+            });
+            cx.notify();
+        });
+    }
+
+    fn sync_find_query(&mut self, cx: &mut Context<Self>) {
+        let query = self.find_query_input.read(cx).value().to_string();
+        self.find.query = query;
+        self.refresh_find(cx);
+    }
+
+    fn sync_find_replacement(&mut self, cx: &mut Context<Self>) {
+        self.find.replacement = self.find_replace_input.read(cx).value().to_string();
+        cx.notify();
+    }
+
+    fn focus_find_field(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let input = if replace {
+            self.find_replace_input.clone()
+        } else {
+            self.find_query_input.clone()
+        };
+        cx.defer_in(window, move |_this, window, cx| {
+            input.update(cx, |state, cx| state.focus(window, cx));
+        });
+    }
+
+    /// 选中文本里可以安全塞进单行查找框的那一段。
+    fn selected_snippet(&self, cx: &Context<Self>) -> Option<String> {
+        let editor = self.docs.get(self.active)?.editor.clone()?;
+        let text = editor.read(cx).selected_text().to_string();
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.contains('\n') || trimmed.chars().count() > 80 {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.close();
+        self.sync_readonly_mode(cx);
+        let editor = self
+            .docs
+            .get(self.active)
+            .and_then(|doc| doc.editor.clone());
+        cx.defer_in(window, move |_this, window, cx| {
+            if let Some(editor) = editor {
+                let handle = editor.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// 查找面板开着时活动编辑器必须只读，否则字符会漏进文档。
+    fn sync_readonly_mode(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get(self.active) else {
+            return;
+        };
+        let Some(editor) = doc.editor.clone() else {
+            return;
+        };
+        let read_only = doc.read_only || self.find.open;
+        editor.update(cx, |state, cx| state.set_readonly(read_only, cx));
+    }
+
+    fn refresh_find(&mut self, cx: &mut Context<Self>) {
+        let query = self.find.query.clone();
+        if let Some(hay) = self.active_text() {
+            self.find.set_query(query, &hay);
+        }
+        cx.notify();
+    }
+
+    /// 查找面板打开时接管几个组合键；字符输入交给查找框自己的输入管线。
+    fn find_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let keystroke = &event.keystroke;
+        let key = keystroke.key.as_str();
+        let control = keystroke.modifiers.control;
+        if control && key == "enter" {
+            if keystroke.modifiers.shift {
+                self.replace_every(window, cx);
+            } else {
+                self.replace_one(window, cx);
+            }
+            return true;
+        }
+        if control && key == "e" && self.find.replace_visible {
+            self.focus_find_field(true, window, cx);
+            return true;
+        }
+        if key == "escape" {
+            self.close_find(window, cx);
+            return true;
+        }
+        if key == "enter" || key == "tab" {
+            // Input 已经把回车吞掉了的话这里不会触发，页面上还有按钮兜底。
+            return false;
+        }
+        false
+    }
+
+    fn find_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = window;
+        self.find_nav(forward, cx);
+    }
+
+    /// 输入框里按回车时的跳转：不抢焦点，键盘可以连续敲。
+    fn find_nav(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(range) = self.find.step(forward) else {
+            cx.notify();
+            return;
+        };
+        if let Some(editor) = self.docs.get(self.active).and_then(|d| d.editor.clone()) {
+            editor.update(cx, |state, cx| state.set_selected_range(range, cx));
+        }
+        cx.notify();
+    }
+
+    fn jump_to(
+        &mut self,
+        range: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.docs.get(self.active) else {
+            return;
+        };
+        let Some(editor) = doc.editor.clone() else {
+            return;
+        };
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(range, cx);
+        });
+        let handle = editor.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn replace_one(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hay) = self.active_text() else {
+            return;
+        };
+        let Some(next) = self.find.replace_current(&hay) else {
+            self.notify_message("没有可替换的匹配".to_string(), cx);
+            return;
+        };
+        self.apply_text(next, "已替换 1 处".to_string(), window, cx);
+    }
+
+    fn replace_every(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hay) = self.active_text() else {
+            return;
+        };
+        let Some((next, count)) = self.find.replace_all(&hay) else {
+            self.notify_message("没有可替换的匹配".to_string(), cx);
+            return;
+        };
+        self.apply_text(next, format!("已替换 {count} 处"), window, cx);
+    }
+
+    /// 把替换结果写回编辑器：替换期间编辑器是只读的，先临时解开。
+    fn apply_text(
+        &mut self,
+        next: String,
+        message: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = {
+            let Some(doc) = self.docs.get_mut(self.active) else {
+                return;
+            };
+            doc.dirty = true;
+            doc.text = next.clone().into();
+            doc.editor.clone()
+        };
+        if let Some(editor) = editor {
+            let payload = next.clone();
+            editor.update(cx, |state, cx| {
+                state.set_readonly(false, cx);
+                state.set_value(payload, window, cx);
+                // 查找面板还开着：替换完继续保持只读，避免按键漏进文档。
+                state.set_readonly(true, cx);
+            });
+        }
+        self.rebuild_outline(cx);
+        let hay = self.active_text().unwrap_or_default();
+        self.find.refresh(&hay);
+        if let Some(doc) = self.docs.get_mut(self.active) {
+            doc.chars = doc.text.chars().count();
+            doc.lines = doc.text.lines().count().max(1);
+        }
+        self.notify_message(message, cx);
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------- 其他
+
+    /// 一键格式化当前文档：把压缩成一行的 JSON / JSONC 重新排版。
+    fn format_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get(self.active) else {
+            return;
+        };
+        if doc.kind == DocKind::Image || doc.kind == DocKind::Pdf {
+            self.notify_message("当前文档不是文本，无法格式化".to_string(), cx);
+            return;
+        }
+        if doc.read_only {
+            self.notify_message("只读文件不能格式化".to_string(), cx);
+            return;
+        }
+        let Some(editor) = doc.editor.clone() else {
+            return;
+        };
+        let lang = doc.lang.clone();
+        let source = editor.read(cx).value().to_string();
+        // 没有扩展名（例如 `...通用版json`）或语言识别失败时，按内容嗅探一次 JSON。
+        let sniffed_json = {
+            let trimmed = source.trim_start_matches('\u{feff}').trim_start();
+            trimmed.starts_with('{') || trimmed.starts_with('[')
+        };
+        if !fmt::supports(&lang) && !sniffed_json {
+            self.notify_message(
+                "「格式化」目前支持 JSON / JSONC 文件".to_string(),
+                cx,
+            );
+            return;
+        }
+        match fmt::format_json(&source, self.settings.tab_size) {
+            Ok(next) if next == source => {
+                self.notify_message("已经是格式化后的排版".to_string(), cx);
+            }
+            Ok(next) => {
+                let lines = next.lines().count();
+                self.apply_text(next, format!("已格式化：{lines} 行"), window, cx);
+                self.sync_readonly_mode(cx);
+            }
+            Err(error) => self.notify_message(format!("格式化失败：{error}"), cx),
+        }
+    }
+
+    fn sync_session(&mut self) {
+        self.session.open = self.docs.iter().filter_map(|d| d.path.clone()).collect();
+        self.session.active = self.active.min(self.session.open.len().saturating_sub(1));
+        self.session.prune_missing();
+    }
+
+    fn drain_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = std::mem::take(&mut self.pending_open);
+        if pending.is_empty() {
+            return;
+        }
+        for path in pending {
+            self.open_path(&path, window, cx);
+        }
+        // 热键/单实例转发过来的打开请求，把窗口带到前台，否则用户看不到结果。
+        window.activate_window();
+    }
+
+    fn window_title(&self) -> String {
+        match self.docs.get(self.active) {
+            Some(doc) => {
+                let dot = if doc.dirty { "● " } else { "" };
+                format!("{dot}{} — RustOpen", doc.title)
+            }
+            None => "RustOpen".to_string(),
+        }
+    }
+
+    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.show_settings = true;
+        cx.notify();
+    }
+
+    /// 让设置面板进入「按组合键」状态，下一次按键被当成热键。
+    fn begin_hotkey_capture(&mut self, cx: &mut Context<Self>) {
+        self.capturing_hotkey = true;
+        self.notify_message(
+            "请按下组合键（至少含 ctrl / alt / win，Esc 取消）".to_string(),
+            cx,
+        );
+    }
+
+    fn capture_hotkey(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        let key = stroke.key.to_ascii_lowercase();
+        if key == "escape" && !stroke.modifiers.control && !stroke.modifiers.alt {
+            self.capturing_hotkey = false;
+            self.notify_message("已取消热键设置".to_string(), cx);
+            return;
+        }
+        // 只按修饰键本身时继续等待真正的按键。
+        if matches!(
+            key.as_str(),
+            "control" | "ctrl" | "alt" | "shift" | "win" | "super" | "meta"
+        ) {
+            return;
+        }
+        let mut mods = 0u32;
+        if stroke.modifiers.control {
+            mods |= crate::hotkey::MOD_CONTROL;
+        }
+        if stroke.modifiers.alt {
+            mods |= crate::hotkey::MOD_ALT;
+        }
+        if stroke.modifiers.shift {
+            mods |= crate::hotkey::MOD_SHIFT;
+        }
+        if stroke.modifiers.platform {
+            mods |= crate::hotkey::MOD_WIN;
+        }
+        let spec = crate::hotkey::format(mods, &key);
+        if !crate::hotkey::is_valid(&spec) {
+            self.notify_message(
+                "热键需要 ctrl / alt / win 中至少一个，请重按".to_string(),
+                cx,
+            );
+            return;
+        }
+        self.capturing_hotkey = false;
+        self.settings.hotkey = spec.clone();
+        self.register_hotkey(&spec, cx);
+    }
+
+    /// 注销旧热键并按新设置注册；失败时把原因写进消息条。
+    fn register_hotkey(&mut self, spec: &str, cx: &mut Context<Self>) {
+        self.hotkey = None; // Drop 时向热键线程投递 WM_QUIT
+        if spec.is_empty() {
+            let _ = self.settings.save();
+            self.notify_message("已关闭全局热键".to_string(), cx);
+            return;
+        }
+        match GlobalHotkey::start(spec, self.hotkey_tx.clone()) {
+            Ok(handle) => {
+                self.hotkey = Some(handle);
+                self.notify_message(format!("全局热键已生效：{spec}"), cx);
+            }
+            Err(err) => {
+                self.settings.hotkey.clear();
+                self.notify_message(format!("热键注册失败：{err}"), cx);
+            }
+        }
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn handle_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let control = event.keystroke.modifiers.control;
+        let shift = event.keystroke.modifiers.shift;
+        let key = event.keystroke.key.as_str();
+        if self.capturing_hotkey {
+            self.capture_hotkey(event, cx);
+            return;
+        }
+        if self.menu.is_some() && key == "escape" {
+            self.menu = None;
+            cx.notify();
+            return;
+        }
+        if self.find.open && self.find_key(event, window, cx) {
+            return;
+        }
+        // 设置窗口打开时：Ctrl+1..6 直达分页，↑/↓ 顺序切换，Tab 不再逃到编辑器。
+        if self.show_settings {
+            let here = SettingsPage::ALL
+                .iter()
+                .position(|page| *page == self.settings_page)
+                .unwrap_or(0);
+            let total = SettingsPage::ALL.len();
+            let target = match key {
+                "1" | "2" | "3" | "4" | "5" | "6" if control => {
+                    Some(SettingsPage::ALL[(key.as_bytes()[0] - b'1') as usize])
+                }
+                "up" => Some(SettingsPage::ALL[(here + total - 1) % total]),
+                "down" => Some(SettingsPage::ALL[(here + 1) % total]),
+                _ => None,
+            };
+            if let Some(page) = target {
+                self.settings_page = page;
+                cx.notify();
+                return;
+            }
+        }
+        // Shift+Alt+F：一键格式化（JSON / JSONC）。
+        if shift && event.keystroke.modifiers.alt && key == "f" {
+            self.format_active(window, cx);
+            return;
+        }
+        match (control, shift, key) {
+            (true, false, "s") => self.save_active(window, cx),
+            (true, true, "f") => self.format_active(window, cx),
+            (true, true, "s") => {
+                let index = self.active;
+                self.save_as(index, window, cx);
+            }
+            (true, false, "o") => self.choose_open(cx),
+            (true, false, "n") => self.new_blank(window, cx),
+            (true, false, "w") => {
+                let index = self.active;
+                self.request_close_tab(index, cx);
+            }
+            (true, false, "f") => self.open_find(false, window, cx),
+            (true, false, "h") => self.open_find(true, window, cx),
+            (true, false, "r") => self.reload_active(window, cx),
+            (true, false, "b") => {
+                self.outline_open = !self.outline_open;
+                self.settings.outline_open = self.outline_open;
+                self.rebuild_outline(cx);
+                let _ = self.settings.save();
+                cx.notify();
+            }
+            (true, false, "p") => {
+                self.preview_open = !self.preview_open;
+                self.settings.preview_open = self.preview_open;
+                let _ = self.settings.save();
+                cx.notify();
+            }
+            (true, false, ",") => {
+                self.show_settings = !self.show_settings;
+                cx.notify();
+            }
+            (false, false, "escape") => {
+                if self.pending_close {
+                    self.pending_close = false;
+                    cx.notify();
+                } else if self.show_settings {
+                    self.show_settings = false;
+                    cx.notify();
+                } else if self.find.open {
+                    self.close_find(window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rebuild_outline(&mut self, cx: &mut Context<Self>) {
+        for doc in &mut self.docs {
+            doc.outline = if self.outline_open {
+                outline::outline_for(&doc.lang, &doc.text)
+            } else {
+                Vec::new()
+            };
+        }
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------- 渲染
+
+    fn action_button(
+        entity: &Entity<Self>,
+        id: &'static str,
+        label: &'static str,
+        handler: fn(&mut Self, &mut Window, &mut Context<Self>),
+    ) -> Button {
+        // id 必须跨帧稳定：gpui 用 ElementId 配对 mouse down/up，
+        // 每帧换 id 会让“按下”和“抬起”落在两个元素上，on_click 永远不触发。
+        // 唯一性交给调用方（同名按钮要各给一个 id，例如查找面板的两个「替换」）。
+        let entity = entity.clone();
+        Button::new(id)
+            .label(label)
+            .small()
+            // 工具栏不要一堆带边框的小方块：透明底 + hover 时才浮出底色，
+            // 视觉上只剩文字，工具栏因此安静下来。
+            .ghost()
+            .on_click(move |_, window, cx| {
+                entity.update(cx, |app, cx| handler(app, window, cx));
+            })
+    }
+
+    /// 工具栏分组之间的 1px 细线，比留白更能说明「这些按钮是一组」。
+    /// 图片 / PDF：按可视区宽度拟合，并回到左上角。
+    fn zoom_fit(&mut self) {
+        let (vw, _) = self.viewport();
+        if let Some(doc) = self.docs.get_mut(self.active) {
+            let page_w = match doc.kind {
+                DocKind::Image => doc.image_size.map(|(w, _)| w as f32),
+                DocKind::Pdf => doc
+                    .pdf_pages
+                    .iter()
+                    .map(|(_, w, _)| *w as f32)
+                    .fold(None, |acc: Option<f32>, w| Some(acc.map_or(w, |a| a.max(w)))),
+                _ => None,
+            };
+            if let Some(w) = page_w.filter(|w| *w > 0.0) {
+                let fit = ((vw - 48.0) / w).clamp(0.1, 8.0);
+                doc.zoom = if doc.kind == DocKind::Pdf {
+                    (fit / 0.55).clamp(0.1, 8.0)
+                } else {
+                    fit
+                };
+                doc.scroll_x = 0.0;
+                doc.scroll_y = 0.0;
+            }
+        }
+    }
+
+    /// Notepad 式菜单栏：一级菜单 + 下拉项，右侧只留两个图标快捷键。
+    fn menu_bar(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let open = self.menu;
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .h(px(32.0))
+            .px_2()
+            .gap_1()
+            .bg(theme.colors.title_bar)
+            .border_b_1()
+            .border_color(theme.colors.border);
+
+        for (menu, label) in [
+            (Menu::File, "文件"),
+            (Menu::Edit, "编辑"),
+            (Menu::View, "视图"),
+        ] {
+            let is_open = open == Some(menu);
+            bar = bar.child(
+                div()
+                    .id(label)
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(is_open, |el| {
+                        el.bg(theme.colors.secondary)
+                            .text_color(theme.colors.accent)
+                    })
+                    .when(!is_open, |el| {
+                        el.hover(|style| style.bg(theme.colors.list_hover))
+                    })
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, _, cx| {
+                            entity.update(cx, |app, cx| {
+                                app.menu = if app.menu == Some(menu) {
+                                    None
+                                } else {
+                                    Some(menu)
+                                };
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .child(label),
+            );
+        }
+
+        bar.child(div().flex_1())
+            .child(Self::icon_button(
+                &theme,
+                entity,
+                "quick-find",
+                IconName::Search,
+                |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    app.open_find(false, window, cx)
+                },
+            ))
+            .child(Self::icon_button(
+                &theme,
+                entity,
+                "quick-settings",
+                IconName::Settings,
+                |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                    app.show_settings = !app.show_settings;
+                    cx.notify();
+                },
+            ))
+            .into_any_element()
+    }
+
+    /// 菜单栏展开后的下拉面板。挂在根节点最后，才能盖住正文。
+    fn menu_overlay(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let Some(menu) = self.menu else {
+            return div().into_any_element();
+        };
+        let kind = self.docs.get(self.active).map(|d| d.kind);
+        let text_doc = matches!(kind, Some(DocKind::Code) | Some(DocKind::Markdown));
+        let image_active = kind == Some(DocKind::Image);
+        let pdf_active = kind == Some(DocKind::Pdf);
+        let markdown = kind == Some(DocKind::Markdown);
+        let stale = self.docs.get(self.active).is_some_and(|d| d.stale);
+
+        let mut items: Vec<AnyElement> = Vec::new();
+        let left = match menu {
+            Menu::File => {
+                items.push(Self::menu_item(
+                    &theme,
+                    entity,
+                    "menu-new",
+                    IconName::FilePlus,
+                    "新建",
+                    "Ctrl+N",
+                    |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        app.new_blank(window, cx)
+                    },
+                ));
+                items.push(Self::menu_item(
+                    &theme,
+                    entity,
+                    "menu-open",
+                    IconName::FolderOpen,
+                    "打开文件…",
+                    "Ctrl+O",
+                    |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| app.choose_open(cx),
+                ));
+                items.push(Self::menu_sep(&theme));
+                items.push(Self::menu_item(
+                    &theme,
+                    entity,
+                    "menu-save",
+                    IconName::Save,
+                    "保存",
+                    "Ctrl+S",
+                    |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        app.save_active(window, cx)
+                    },
+                ));
+                items.push(Self::menu_item(
+                    &theme,
+                    entity,
+                    "menu-save-as",
+                    IconName::SaveAll,
+                    "另存为…",
+                    "Ctrl+Shift+S",
+                    |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        let index = app.active;
+                        app.save_as(index, window, cx);
+                    },
+                ));
+                items.push(Self::menu_sep(&theme));
+                items.push(Self::menu_item(
+                    &theme,
+                    entity,
+                    "menu-close-tab",
+                    IconName::X,
+                    "关闭标签",
+                    "Ctrl+W",
+                    |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                        app.request_close_tab(app.active, cx)
+                    },
+                ));
+                items.push(Self::menu_item(
+                    &theme,
+                    entity,
+                    "menu-quit",
+                    IconName::LogOut,
+                    "退出",
+                    "Ctrl+Q",
+                    |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        let _ = app.request_close(window, cx);
+                        cx.notify();
+                    },
+                ));
+                8.0
+            }
+            Menu::Edit => {
+                items.push(Self::menu_item(
+                    &theme,
+                    entity,
+                    "menu-find",
+                    IconName::Search,
+                    "查找",
+                    "Ctrl+F",
+                    |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        app.open_find(false, window, cx)
+                    },
+                ));
+                items.push(Self::menu_item(
+                    &theme,
+                    entity,
+                    "menu-replace",
+                    IconName::ReplaceAll,
+                    "替换",
+                    "Ctrl+H",
+                    |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        app.open_find(true, window, cx)
+                    },
+                ));
+                if text_doc {
+                    items.push(Self::menu_sep(&theme));
+                    items.push(Self::menu_item(
+                        &theme,
+                        entity,
+                        "menu-fold",
+                        IconName::FoldVertical,
+                        "折叠全部",
+                        "",
+                        |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                            if let Some(editor) =
+                                app.docs.get(app.active).and_then(|d| d.editor.clone())
+                            {
+                                editor.update(cx, |state, cx| state.fold_all(cx));
+                            }
+                        },
+                    ));
+                    items.push(Self::menu_item(
+                        &theme,
+                        entity,
+                        "menu-unfold",
+                        IconName::UnfoldVertical,
+                        "展开全部",
+                        "",
+                        |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                            if let Some(editor) =
+                                app.docs.get(app.active).and_then(|d| d.editor.clone())
+                            {
+                                editor.update(cx, |state, cx| state.unfold_all(cx));
+                            }
+                        },
+                    ));
+                }
+                if text_doc && !image_active && !pdf_active {
+                    items.push(Self::menu_item(
+                        &theme,
+                        entity,
+                        "menu-format",
+                        IconName::Sparkles,
+                        "格式化",
+                        "Ctrl+Shift+F",
+                        |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                            app.format_active(window, cx)
+                        },
+                    ));
+                }
+                52.0
+            }
+            Menu::View => {
+                if markdown {
+                    let preview_label = if self.preview_open {
+                        "隐藏 Markdown 预览"
+                    } else {
+                        "Markdown 预览"
+                    };
+                    items.push(Self::menu_item(
+                        &theme,
+                        entity,
+                        "menu-preview",
+                        IconName::PanelRight,
+                        preview_label,
+                        "Ctrl+P",
+                        |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                            app.preview_open = !app.preview_open;
+                            app.settings.preview_open = app.preview_open;
+                            let _ = app.settings.save();
+                            cx.notify();
+                        },
+                    ));
+                }
+                let outline_label = if self.outline_open {
+                    "收起大纲"
+                } else {
+                    "显示大纲"
+                };
+                items.push(Self::menu_item(
+                    &theme,
+                    entity,
+                    "menu-outline",
+                    IconName::ListTree,
+                    outline_label,
+                    "Ctrl+B",
+                    |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                        app.outline_open = !app.outline_open;
+                        app.settings.outline_open = app.outline_open;
+                        let _ = app.settings.save();
+                        app.rebuild_outline(cx);
+                    },
+                ));
+                items.push(Self::menu_sep(&theme));
+                items.push(Self::menu_item(
+                    &theme,
+                    entity,
+                    "menu-open-folder",
+                    IconName::FolderPlus,
+                    "打开文件夹…",
+                    "",
+                    |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| app.choose_folder(cx),
+                ));
+                if self.folder.is_some() {
+                    items.push(Self::menu_item(
+                        &theme,
+                        entity,
+                        "menu-close-folder",
+                        IconName::PanelRightClose,
+                        "关闭目录树",
+                        "",
+                        |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| app.close_folder(cx),
+                    ));
+                }
+                if image_active || pdf_active {
+                    items.push(Self::menu_sep(&theme));
+                    items.push(Self::menu_item(
+                        &theme,
+                        entity,
+                        "menu-zoom-in",
+                        IconName::ZoomIn,
+                        "放大",
+                        "Ctrl+滚轮",
+                        |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                            if let Some(doc) = app.docs.get_mut(app.active) {
+                                doc.zoom = (doc.zoom + 0.25).min(8.0);
+                            }
+                            cx.notify();
+                        },
+                    ));
+                    items.push(Self::menu_item(
+                        &theme,
+                        entity,
+                        "menu-zoom-out",
+                        IconName::ZoomOut,
+                        "缩小",
+                        "Ctrl+滚轮",
+                        |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                            if let Some(doc) = app.docs.get_mut(app.active) {
+                                doc.zoom = (doc.zoom - 0.25).max(0.1);
+                            }
+                            cx.notify();
+                        },
+                    ));
+                    items.push(Self::menu_item(
+                        &theme,
+                        entity,
+                        "menu-zoom-fit",
+                        IconName::Maximize,
+                        "适应宽度",
+                        "",
+                        |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                            app.zoom_fit();
+                            cx.notify();
+                        },
+                    ));
+                }
+                if stale {
+                    items.push(Self::menu_item(
+                        &theme,
+                        entity,
+                        "menu-reload",
+                        IconName::RefreshCw,
+                        "重新载入",
+                        "",
+                        |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                            app.reload_active(window, cx)
+                        },
+                    ));
+                }
+                items.push(Self::menu_sep(&theme));
+                items.push(Self::menu_item(
+                    &theme,
+                    entity,
+                    "menu-settings",
+                    IconName::Settings,
+                    "设置…",
+                    "Ctrl+,",
+                    |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                        app.show_settings = true;
+                        cx.notify();
+                    },
+                ));
+                96.0
+            }
+        };
+
+        div()
+            .absolute()
+            .top(px(31.0))
+            .left(px(left))
+            .w(px(248.0))
+            .p_1()
+            .rounded_md()
+            .bg(theme.colors.popover)
+            .border_1()
+            .border_color(theme.colors.border)
+            .children(items)
+            .into_any_element()
+    }
+
+    fn menu_sep(theme: &Theme) -> AnyElement {
+        div()
+            .h(px(1.0))
+            .my_1()
+            .bg(theme.colors.border)
+            .into_any_element()
+    }
+
+    fn menu_item<H>(
+        theme: &Theme,
+        entity: &Entity<Self>,
+        id: &'static str,
+        icon: IconName,
+        label: &'static str,
+        shortcut: &'static str,
+        handler: H,
+    ) -> AnyElement
+    where
+        H: Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    {
+        let entity = entity.clone();
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .text_sm()
+            .text_color(theme.colors.foreground)
+            .hover(|style| style.bg(theme.colors.list_hover))
+            .on_click(move |_, window, cx| {
+                entity.update(cx, |app, cx| {
+                    app.menu = None;
+                    handler(app, window, cx);
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .w(px(18.0))
+                    .flex()
+                    .items_center()
+                    .child(
+                        Icon::new(icon)
+                            .with_size(Size::Small)
+                            .text_color(theme.colors.foreground.opacity(0.62)),
+                    ),
+            )
+            .child(div().flex_1().child(label))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.colors.muted_foreground)
+                    .child(shortcut),
+            )
+            .into_any_element()
+    }
+
+    fn icon_button<H>(
+        theme: &Theme,
+        entity: &Entity<Self>,
+        id: &'static str,
+        icon: IconName,
+        handler: H,
+    ) -> AnyElement
+    where
+        H: Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    {
+        let entity = entity.clone();
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(26.0))
+            .h(px(24.0))
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.colors.list_hover))
+            .on_click(move |_, window, cx| {
+                entity.update(cx, |app, cx| {
+                    handler(app, window, cx);
+                    cx.notify();
+                });
+            })
+            .child(
+                Icon::new(icon)
+                    .with_size(Size::Small)
+                    .text_color(theme.colors.foreground.opacity(0.62)),
+            )
+            .into_any_element()
+    }
+
+    fn tabs(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let accent = theme.colors.accent;
+        let tabs = self
+            .docs
+            .iter()
+            .enumerate()
+            .map(|(index, doc)| {
+                let active = index == self.active;
+                let close_entity = entity.clone();
+                let middle_entity = entity.clone();
+                let pick_entity = entity.clone();
+                let label = doc.display_name();
+                div()
+                    .id(("tab", index))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(34.0))
+                    .px_3()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    // 2px 顶部指示条：活动标签唯一的强调，不加边框。
+                    .border_t_2()
+                    .border_color(if active {
+                        accent
+                    } else {
+                        theme.colors.tab
+                    })
+                    .when(active, |el| {
+                        el.bg(theme.colors.tab_active)
+                            .text_color(theme.colors.tab_active_foreground)
+                    })
+                    .when(!active, |el| {
+                        el.bg(theme.colors.tab)
+                            .text_color(theme.colors.tab_foreground)
+                    })
+                    .hover(|style| style.bg(theme.colors.list_hover))
+                    .on_click(move |_, _, cx| {
+                        pick_entity.update(cx, |app, cx| {
+                            app.active = index;
+                            app.sync_readonly_mode(cx);
+                            app.sync_session();
+                            cx.notify();
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                        middle_entity.update(cx, |app, cx| app.request_close_tab(index, cx));
+                    })
+                    .child(div().text_sm().child(label))
+                    .child(
+                        div()
+                            .id(("tab-close", index))
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .text_size(px(12.0))
+                            .text_color(theme.colors.muted_foreground)
+                            .cursor_pointer()
+                            .hover(|style| {
+                                style
+                                    .bg(theme.colors.list_active)
+                                    .text_color(theme.colors.foreground)
+                            })
+                            .on_click(move |_, _, cx| {
+                                close_entity.update(cx, |app, cx| app.request_close_tab(index, cx));
+                            })
+                            .child("×"),
+                    )
+            })
+            .collect::<Vec<_>>();
+
+        div()
+            .flex()
+            .items_end()
+            .h(px(34.0))
+            .bg(theme.colors.tab_bar)
+            .border_b_1()
+            .border_color(theme.colors.border)
+            .overflow_x_scrollbar()
+            .children(tabs)
+            .into_any_element()
+    }
+
+    fn find_panel(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let status = if self.find.status.is_empty() {
+            String::new()
+        } else {
+            self.find.status.clone()
+        };
+        let location = self
+            .find
+            .current_range()
+            .and_then(|range| self.docs.get(self.active).map(|d| (d, range)))
+            .map(|(doc, range)| {
+                let (line, col) = outline::line_col_at(&doc.text, range.start);
+                format!("第 {line} 行 {col} 列")
+            })
+            .unwrap_or_default();
+        let status = if location.is_empty() {
+            status
+        } else {
+            format!("{status} · {location}")
+        };
+        let case = self.find.case_sensitive;
+        let word = self.find.whole_word;
+        let replace_visible = self.find.replace_visible;
+        let query_input = self.find_query_input.clone();
+        let replace_input = self.find_replace_input.clone();
+
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .mx_3()
+            .my_2()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(theme.colors.popover)
+            .border_1()
+            .border_color(theme.colors.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.colors.muted_foreground)
+                            .child("查找"),
+                    )
+                    .child(
+                        div()
+                            .w(px(240.0))
+                            .h(px(26.0))
+                            .px_2()
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .border_1()
+                            .border_color(theme.colors.border)
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(
+                                Editor::new(&query_input)
+                                    .with_size(Size::XSmall)
+                                    .h(px(26.0)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(120.0))
+                            .text_xs()
+                            .text_color(theme.colors.muted_foreground)
+                            .child(status),
+                    )
+                    // 计数靠左跟着输入框，按钮压到最右边，中间留白。
+                    .child(div().flex_1())
+                    .child(
+                        Self::action_button(entity, "find-case", "Aa", |app, _, cx| {
+                            app.find.case_sensitive = !app.find.case_sensitive;
+                            app.refresh_find(cx);
+                        })
+                        .when(case, |b| b.primary()),
+                    )
+                    .child(
+                        Self::action_button(entity, "find-word", "全词", |app, _, cx| {
+                            app.find.whole_word = !app.find.whole_word;
+                            app.refresh_find(cx);
+                        })
+                        .when(word, |b| b.primary()),
+                    )
+                    .child(Self::action_button(
+                        entity,
+                        "find-prev",
+                        "上一个",
+                        |app, window, cx| {
+                            app.find_step(false, window, cx);
+                        },
+                    ))
+                    .child(Self::action_button(
+                        entity,
+                        "find-next",
+                        "下一个",
+                        |app, window, cx| {
+                            app.find_step(true, window, cx);
+                        },
+                    ))
+                    .child(Self::action_button(
+                        entity,
+                        "find-replace-mode",
+                        "替换",
+                        |app, window, cx| {
+                            app.find.replace_visible = !app.find.replace_visible;
+                            let _ = window;
+                            cx.notify();
+                        },
+                    ))
+                    .child(Self::action_button(
+                        entity,
+                        "find-close",
+                        "关闭",
+                        |app, window, cx| {
+                            app.close_find(window, cx);
+                        },
+                    )),
+            );
+
+        if replace_visible {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.colors.muted_foreground)
+                            .child("替换"),
+                    )
+                    .child(
+                        div()
+                            .w(px(240.0))
+                            .h(px(26.0))
+                            .px_2()
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .border_1()
+                            .border_color(theme.colors.border)
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(
+                                Editor::new(&replace_input)
+                                    .with_size(Size::XSmall)
+                                    .h(px(26.0)),
+                            ),
+                    )
+                    .child(Self::action_button(
+                        entity,
+                        "find-replace-one",
+                        "替换",
+                        |app, window, cx| {
+                            app.replace_one(window, cx);
+                        },
+                    ))
+                    .child(Self::action_button(
+                        entity,
+                        "find-replace-all",
+                        "全部替换",
+                        |app, window, cx| {
+                            app.replace_every(window, cx);
+                        },
+                    )),
+            );
+        }
+
+        panel.into_any_element()
+    }
+
+    fn outline_panel(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let items = self
+            .docs
+            .get(self.active)
+            .map(|d| d.outline.clone())
+            .unwrap_or_default();
+        let text = self
+            .docs
+            .get(self.active)
+            .map(|d| d.text.to_string())
+            .unwrap_or_default();
+
+        let rows = items.into_iter().enumerate().map(|(ix, item)| {
+            let entity = entity.clone();
+            let offset = outline::offset_of_line(&text, item.line).unwrap_or(0);
+            let end = (offset + item.title.len()).min(text.len());
+            let indent = px(8.0 + item.depth as f32 * 12.0);
+            div()
+                .id(("outline", ix))
+                .h(px(24.0))
+                .pl(indent)
+                .pr_2()
+                .flex()
+                .items_center()
+                .text_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.colors.list_hover))
+                .on_click(move |_, window, cx| {
+                    let range = offset..end.max(offset);
+                    entity.update(cx, |app, cx| {
+                        app.jump_to(range, window, cx);
+                    });
+                })
+                .child(item.title)
+        });
+
+        div()
+            .w(px(220.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(theme.colors.border)
+            .bg(theme.colors.background)
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .text_color(theme.colors.muted_foreground)
+                    .child("大纲"),
+            )
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn viewport(&self) -> (f32, f32) {
+        (self.viewport_w.max(160.0), self.viewport_h.max(160.0))
+    }
+
+    /// 图片 / PDF 视图共用：滚轮滚动（Ctrl 时缩放）。
+    fn scroll_active(&mut self, dx: f32, dy: f32) {
+        let (vw, vh) = self.viewport();
+        if let Some(doc) = self.docs.get_mut(self.active) {
+            let (cw, ch) = doc.content_size();
+            doc.scroll_x = (doc.scroll_x - dx).clamp(0.0, (cw - vw).max(0.0));
+            doc.scroll_y = (doc.scroll_y - dy).clamp(0.0, (ch - vh).max(0.0));
+        }
+    }
+
+    fn zoom_active(&mut self, dy: f32, cx: &mut Context<Self>) {
+        let steps = if dy > 0.0 {
+            -0.1
+        } else if dy < 0.0 {
+            0.1
+        } else {
+            0.0
+        };
+        if let Some(doc) = self.docs.get_mut(self.active) {
+            doc.zoom = (doc.zoom + steps).clamp(0.1, 8.0);
+        }
+        cx.notify();
+    }
+
+    fn image_view(&self, entity: &Entity<Self>, cx: &mut Context<Self>, doc: &Doc) -> AnyElement {
+        let theme = cx.theme().clone();
+        let backdrop = self.settings.image_backdrop;
+        let (w, h) = doc.image_size.unwrap_or((960, 640));
+        let zoom = doc.zoom.clamp(0.1, 8.0);
+        let width = (w as f32 * zoom).max(32.0);
+        let height = (h as f32 * zoom).max(32.0);
+        let path = doc.path.clone().unwrap_or_default();
+
+        let (vw, vh) = self.viewport();
+        let content_w = (width + 48.0).max(vw);
+        let content_h = (height + 48.0).max(vh);
+        let max_x = (content_w - vw).max(0.0);
+        let max_y = (content_h - vh).max(0.0);
+        let sx = doc.scroll_x.clamp(0.0, max_x);
+        let sy = doc.scroll_y.clamp(0.0, max_y);
+
+        let content = div()
+            .absolute()
+            .left(px(-sx))
+            .top(px(-sy))
+            .w(px(content_w))
+            .h(px(content_h))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .child(
+                img(path)
+                    .w(px(width))
+                    .h(px(height))
+                    .object_fit(ObjectFit::Contain),
+            );
+
+        let thumb = if max_y > 1.0 {
+            let track = (vh - 12.0).max(24.0);
+            let thumb_h = (track * vh / content_h).clamp(24.0, track);
+            let top = 6.0 + (track - thumb_h) * (sy / max_y).clamp(0.0, 1.0);
+            Some(
+                div()
+                    .absolute()
+                    .right(px(3.0))
+                    .top(px(top))
+                    .w(px(6.0))
+                    .h(px(thumb_h))
+                    .rounded_full()
+                    .bg(theme.colors.border)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let mut stage = div()
+            .id("image-stage")
+            .relative()
+            .size_full()
+            .min_h_0()
+            .overflow_hidden()
+            .on_scroll({
+                let entity = entity.clone();
+                move |ev: &ScrollEvent, _window, cx| {
+                    let (dx, dy) = wheel_delta(ev);
+                    entity.update(cx, |app, cx| {
+                        if ev.modifiers.control {
+                            app.zoom_active(dy, cx);
+                        } else {
+                            app.scroll_active(dx, dy);
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+
+        stage = match backdrop {
+            ImageBackdrop::Plain => stage.bg(theme.colors.background),
+            ImageBackdrop::Dark => stage.bg(rgb(0x1B1D21)),
+            ImageBackdrop::Checker => stage.child(checkerboard()),
+        };
+
+        stage.child(content).children(thumb).into_any_element()
+    }
+
+    /// PDF：把后台渲染好的页面纵向排开，复用图片的缩放比例。
+    fn pdf_view(&self, cx: &mut Context<Self>, doc: &Doc) -> AnyElement {
+        let theme = cx.theme().clone();
+        let note = doc.pdf_note.clone();
+        let pages = doc.pdf_pages.clone();
+        let zoom = doc.zoom.clamp(0.1, 8.0);
+        let scale = zoom * 0.55;
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_5()
+            .child(div().h(px(24.0)));
+
+        if pages.is_empty() {
+            body = body.child(
+                div()
+                    .py_10()
+                    .text_sm()
+                    .text_color(theme.colors.muted_foreground)
+                    .child(if note.is_empty() {
+                        "没有可显示的页面".to_string()
+                    } else {
+                        note.clone()
+                    }),
+            );
+        } else {
+            if !note.is_empty() {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.colors.muted_foreground)
+                        .child(note.clone()),
+                );
+            }
+            for (path, w, h) in pages {
+                body = body.child(
+                    div().flex().flex_col().items_center().gap_1().child(
+                        img(path)
+                            .w(px((w as f32 * scale).max(32.0)))
+                            .h(px((h as f32 * scale).max(32.0)))
+                            .object_fit(ObjectFit::Contain),
+                    ),
+                );
+            }
+        }
+
+        let (vw, vh) = self.viewport();
+        let (content_w, content_h) = doc.content_size();
+        let content_w = content_w.max(vw);
+        let content_h = content_h.max(vh);
+        let max_y = (content_h - vh).max(0.0);
+        let sy = doc.scroll_y.clamp(0.0, max_y);
+
+        let thumb = if max_y > 1.0 {
+            let track = (vh - 12.0).max(24.0);
+            let thumb_h = (track * vh / content_h).clamp(24.0, track);
+            let top = 6.0 + (track - thumb_h) * (sy / max_y).clamp(0.0, 1.0);
+            Some(
+                div()
+                    .absolute()
+                    .right(px(3.0))
+                    .top(px(top))
+                    .w(px(6.0))
+                    .h(px(thumb_h))
+                    .rounded_full()
+                    .bg(theme.colors.border)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        div()
+            .id("pdf-stage")
+            .relative()
+            .size_full()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(theme.colors.secondary)
+            .on_scroll({
+                let entity = cx.entity();
+                move |ev: &ScrollEvent, _window, cx| {
+                    let (dx, dy) = wheel_delta(ev);
+                    entity.update(cx, |app, cx| {
+                        if ev.modifiers.control {
+                            app.zoom_active(dy, cx);
+                        } else {
+                            app.scroll_active(dx, dy);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(-sy))
+                    .w(px(content_w))
+                    .h(px(content_h))
+                    .child(body),
+            )
+            .children(thumb)
+            .into_any_element()
+    }
+
+    // ---------------------------------------------------------------- 文件夹
+
+    fn open_folder(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let tree = FolderTree::new(path);
+        let count = tree.entries.len();
+        let truncated = tree.truncated();
+        self.folder = Some(tree);
+        self.notify_message(
+            if truncated {
+                format!("已展开目录（前 {count} 项，已截断）")
+            } else {
+                format!("已展开目录（{count} 项），点左侧文件在右侧打开")
+            },
+            cx,
+        );
+    }
+
+    fn close_folder(&mut self, cx: &mut Context<Self>) {
+        self.folder = None;
+        cx.notify();
+    }
+
+    fn toggle_folder_entry(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(folder) = &mut self.folder {
+            folder.toggle(&path);
+        }
+        cx.notify();
+    }
+
+    /// 折叠状态下要跳过的子项。
+    fn visible_folder_entries(&self) -> Vec<crate::folder::FolderEntry> {
+        self.folder
+            .as_ref()
+            .map(|folder| folder.visible())
+            .unwrap_or_default()
+    }
+
+    fn folder_panel(&self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let Some(folder) = &self.folder else {
+            return div().into_any_element();
+        };
+        let active_key = self
+            .docs
+            .get(self.active)
+            .map(|d| d.key.clone())
+            .unwrap_or_default();
+
+        let mut rows = Vec::new();
+        for entry in self.visible_folder_entries() {
+            let is_active =
+                !active_key.is_empty() && Self::canonical_key(&entry.path) == active_key;
+            let collapsed = folder.collapsed.contains(&entry.path);
+            let indent = px(8.0 + entry.depth as f32 * 12.0);
+            let icon = if entry.dir {
+                if collapsed {
+                    "▸"
+                } else {
+                    "▾"
+                }
+            } else {
+                "·"
+            };
+            let color = if is_active {
+                theme.colors.accent
+            } else if entry.dir {
+                theme.colors.foreground
+            } else {
+                theme.colors.muted_foreground
+            };
+
+            let row = div()
+                .id(format!("folder:{}", entry.path.to_string_lossy()))
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(22.0))
+                .pl(indent)
+                .pr_2()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_xs()
+                .text_color(color)
+                .when(is_active, |el| el.bg(theme.colors.list_hover))
+                .hover(|style| style.bg(theme.colors.list_hover))
+                .child(div().w(px(10.0)).child(icon))
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(entry.name.clone()),
+                )
+                .on_click({
+                    let entity = entity.clone();
+                    let path = entry.path.clone();
+                    let is_dir = entry.dir;
+                    move |_, window, cx| {
+                        entity.update(cx, |app, cx| {
+                            if is_dir {
+                                app.toggle_folder_entry(path.clone(), cx);
+                            } else {
+                                app.open_path(&path, window, cx);
+                            }
+                        });
+                    }
+                });
+            rows.push(row);
+        }
+
+        div()
+            .w(px(280.0))
+            .h_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(theme.colors.border)
+            .bg(theme.colors.background)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(theme.colors.border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .text_color(theme.colors.muted_foreground)
+                            .child(folder.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("folder-close")
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(theme.colors.muted_foreground)
+                            .hover(|style| style.text_color(theme.colors.foreground))
+                            .child("×")
+                            .on_click({
+                                let entity = entity.clone();
+                                move |_, _, cx| {
+                                    entity.update(cx, |app, cx| app.close_folder(cx));
+                                }
+                            }),
+                    ),
+            )
+            .when(folder.entries.is_empty(), {
+                let root = folder.root.display().to_string();
+                move |el| {
+                    el.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .text_xs()
+                            .text_color(theme.colors.muted_foreground)
+                            .child(format!("空目录：{root}")),
+                    )
+                }
+            })
+            .child(
+                div()
+                    .id("folder-tree")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .track_scroll(&self.folder_scroll)
+                    .overflow_y_scrollbar()
+                    .py_1()
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
+    fn preview_view(&self, doc: &Doc, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let base = doc.path.as_deref().and_then(|p| p.parent());
+        let body = crate::mdpaths::rewrite_image_paths(&doc.text, base);
+        let width = self.settings.preview_width;
+        div()
+            .w(px(width))
+            .h_full()
+            .border_l_1()
+            .border_color(theme.colors.border)
+            .bg(theme.colors.background)
+            .overflow_y_scrollbar()
+            .child(div().p_4().child(markdown(body)))
+            .into_any_element()
+    }
+
+    fn status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let doc = self.docs.get(self.active);
+        let path = match doc {
+            Some(d) => match d.path.as_ref() {
+                Some(p) => truncate_path(&p.display().to_string(), 70),
+                None => d.title.clone(),
+            },
+            None => "空白".to_string(),
+        };
+        let (line, col) = doc
+            .and_then(|d| d.editor.as_ref())
+            .map(|editor| {
+                let pos = editor.read(cx).cursor_position();
+                (pos.line + 1, pos.character + 1)
+            })
+            .unwrap_or((0, 0));
+        let lang = doc
+            .map(|d| d.lang.clone())
+            .unwrap_or_else(|| "text".to_string());
+        let encoding = doc.map(|d| d.encoding.label()).unwrap_or("UTF-8");
+        let eol = doc.map(|d| d.eol.label()).unwrap_or("LF");
+        let size = doc
+            .and_then(|d| d.path.as_ref())
+            .map(|p| io::file_size(p))
+            .map(io::human_size)
+            .unwrap_or_else(|| format!("{} 字符", doc.map(|d| d.chars).unwrap_or(0)));
+
+        let is_image = doc.is_some_and(|d| d.kind == DocKind::Image);
+        let is_pdf = doc.is_some_and(|d| d.kind == DocKind::Pdf);
+        let zoom = doc.map(|d| d.zoom).unwrap_or(1.0);
+        let dims = doc
+            .and_then(|d| d.image_size)
+            .map(|(w, h)| format!("{w}×{h}"));
+        let read_only = doc.is_some_and(|d| d.read_only);
+        let dirty = doc.is_some_and(|d| d.dirty);
+
+        let mut meta: Vec<String> = Vec::new();
+        if is_image {
+            meta.push(format!("{:.0}%", zoom * 100.0));
+            if let Some(dims) = dims {
+                meta.push(dims);
+            }
+            meta.push(size);
+            meta.push("图片".to_string());
+        } else if is_pdf {
+            let pages = doc.map(|d| d.pdf_pages.len()).unwrap_or(0);
+            let total = doc
+                .and_then(|d| d.pdf_note.split("共 ").nth(1))
+                .and_then(|rest| rest.split(' ').next())
+                .unwrap_or("");
+            meta.push(if total.is_empty() {
+                format!("{pages} 页")
+            } else {
+                format!("{pages}/{total} 页")
+            });
+            meta.push(format!("{:.0}%", zoom * 100.0));
+            meta.push(size);
+            meta.push("PDF".to_string());
+        } else {
+            meta.push(format!("Ln {line}, Col {col}"));
+            meta.push(format!("{} 行", doc.map(|d| d.lines).unwrap_or(0)));
+            meta.push(size);
+            meta.push(encoding.to_string());
+            meta.push(eol.to_string());
+            meta.push(lang);
+        }
+        if read_only {
+            meta.push("只读".to_string());
+        }
+
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .h(px(26.0))
+            .px_3()
+            .text_size(px(11.0))
+            .text_color(theme.colors.muted_foreground)
+            .bg(theme.colors.status_bar)
+            .border_t_1()
+            .border_color(theme.colors.border)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(path),
+            );
+
+        if dirty {
+            // 未保存只在状态栏留一个朱红小点，不用文字吵闹。
+            bar = bar.child(
+                div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded_full()
+                    .bg(theme.colors.accent)
+                    .flex_shrink_0(),
+            );
+        }
+
+        let right = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .flex_shrink_0()
+            .children(meta.into_iter().map(|item| div().child(item)));
+        bar.child(right).into_any_element()
+    }
+
+// ------------------------------------------------------------- 设置窗口
+
+    /// 设置窗口：左栏导航 + 右栏单页表单。
+    ///
+    /// 布局取舍（性能与体验各让一步的地方）：
+    /// - 固定 904×624，不随窗口尺寸抖动；正文只构建**当前页**，单帧元素数从
+    ///   「全部设置项堆在一列」降到「一屏十来个」，切页即换子树；
+    /// - 标题栏与操作栏常驻，正文独立滚动：`完成` 永远在原地，不用滚到底；
+    /// - 每一行都是「标签 + 一句解释 + 右侧控件」：开关用 Switch，互斥选项用
+    ///   分段按钮，配色用带真实色板的单选行，字号用步进器 —— 一眼能扫、一击能改。
+    fn settings_panel(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let page = self.settings_page;
+
+        let rail = div()
+            .w(px(212.0))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(theme.colors.sidebar)
+            .border_r_1()
+            .border_color(theme.colors.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .px_4()
+                    .pt_4()
+                    .pb_4()
+                    .child(div().text_lg().child("设置"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.colors.muted_foreground)
+                            .child("改动即时生效并自动保存"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .px_2()
+                    .children(SettingsPage::ALL.iter().map(|item| {
+                        settings_nav_item(&theme, entity, *item, *item == page)
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .px_4()
+                    .pt_3()
+                    .pb_4()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.colors.muted_foreground)
+                            .child(format!("RustOpen {}", env!("CARGO_PKG_VERSION"))),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.colors.muted_foreground)
+                            .child("Esc 关闭 · ↑↓ 或 Ctrl 1–6 分页"),
+                    ),
+            );
+
+        let header = div()
+            .h(px(56.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px_5()
+            .border_b_1()
+            .border_color(theme.colors.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(div().text_base().child(page.label()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.colors.muted_foreground)
+                            .child(page.hint()),
+                    ),
+            )
+            .child({
+                let entity = entity.clone();
+                Button::new("settings-close")
+                    .label("✕")
+                    .small()
+                    .ghost()
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |app, cx| {
+                            app.show_settings = false;
+                            cx.notify();
+                        });
+                    })
+            });
+
+        let body = self.settings_page_body(entity, cx);
+
+        let footer = div()
+            .h(px(58.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px_5()
+            .border_t_1()
+            .border_color(theme.colors.border)
+            .bg(theme.colors.sidebar)
+            .child(kbd(&theme, "Ctrl ,", "随时打开设置"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(page != SettingsPage::Keys, |this| {
+                        let entity = entity.clone();
+                        this.child(
+                            Button::new("settings-reset")
+                                .label("恢复本页默认")
+                                .small()
+                                .ghost()
+                                .on_click(move |_, window, cx| {
+                                    entity
+                                        .update(cx, |app, cx| app.reset_settings_page(window, cx));
+                                }),
+                        )
+                    })
+                    .child({
+                        let entity = entity.clone();
+                        Button::new("settings-done")
+                            .label("完成")
+                            .small()
+                            .primary()
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |app, cx| {
+                                    app.show_settings = false;
+                                    cx.notify();
+                                });
+                            })
+                    }),
+            );
+
+        let column = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .h_full()
+                            .overflow_y_scrollbar()
+                            .id(format!("settings-scroll-{}", page.label()))
+                            .child(
+                                div()
+                                    .px_5()
+                                    .py_4()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_4()
+                                    .child(body),
+                            ),
+                    ),
+            )
+            .child(footer);
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(theme.colors.overlay)
+            .child(
+                div()
+                    .w(px(904.0))
+                    .h(px(624.0))
+                    .max_w_full()
+                    .max_h_full()
+                    .flex()
+                    .overflow_hidden()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.colors.border)
+                    .bg(theme.colors.popover)
+                    .child(rail)
+                    .child(column),
+            )
+            .into_any_element()
+    }
+
+    /// 只构建当前页的表单内容。
+    fn settings_page_body(
+        &self,
+        entity: &Entity<Self>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let s = &self.settings;
+        let dark = s.ui_theme == UiTheme::Dark;
+        let mut groups: Vec<AnyElement> = Vec::new();
+
+        match self.settings_page {
+            SettingsPage::Appearance => {
+                let theme_labels: Vec<&'static str> =
+                    UiTheme::all().iter().map(|mode| mode.label()).collect();
+                groups.push(settings_group(
+                    &theme,
+                    Some("界面主题"),
+                    vec![settings_row(
+                        &theme,
+                        "主题模式",
+                        Some("浅色＝白底朱红，深色＝石墨夜读".into()),
+                        segmented(
+                            &theme,
+                            "ui-theme",
+                            entity,
+                            &theme_labels,
+                            if dark { 1 } else { 0 },
+                            |app, index| app.settings.ui_theme = UiTheme::all()[index],
+                        ),
+                    )],
+                ));
+
+                let rows = CodeTheme::all()
+                    .iter()
+                    .map(|scheme| {
+                        let scheme = *scheme;
+                        let selected = s.code_theme == scheme;
+                        settings_choice(
+                            &theme,
+                            entity,
+                            format!("code-theme-{}", scheme.label()),
+                            scheme.label(),
+                            selected,
+                            code_swatch(&theme, codetheme::swatches(scheme, dark)),
+                            move |app| app.settings.code_theme = scheme,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                groups.push(settings_group(&theme, Some("代码配色"), rows));
+
+                groups.push(settings_group(
+                    &theme,
+                    Some("当前配色速览"),
+                    vec![div()
+                        .px_3()
+                        .py_3()
+                        .flex()
+                        .items_end()
+                        .gap_3()
+                        .child(palette_chip(&theme, "背景", theme.colors.background))
+                        .child(palette_chip(&theme, "文字", theme.colors.foreground))
+                        .child(palette_chip(&theme, "边框", theme.colors.border))
+                        .child(palette_chip(&theme, "强调", rgb(ACCENT).into()))
+                        .into_any_element()],
+                ));
+            }
+
+            SettingsPage::Typography => {
+                // 字体候选少则四五个、多则几十上百，逐个点 ‹ › 是折磨：换成可搜索下拉。
+                let mono_font = match self.font_select.clone() {
+                    Some(state) => Select::new(&state)
+                        .small()
+                        .w(px(210.0))
+                        .menu_width(px(260.0))
+                        .into_any_element(),
+                    None => div()
+                        .text_sm()
+                        .child(s.mono_font.clone())
+                        .into_any_element(),
+                };
+
+                groups.push(settings_group(
+                    &theme,
+                    Some("等宽字体（代码）"),
+                    vec![
+                        settings_row(
+                            &theme,
+                            "字体",
+                            Some(format!("共 {} 个可选，下拉里可直接搜索", self.mono_fonts.len()).into()),
+                            mono_font,
+                        ),
+                        settings_row(
+                            &theme,
+                            "字号",
+                            Some("代码正文字号，9 – 32 px".into()),
+                            stepper("mono-size", entity, s.mono_size, 9.0, 32.0, |app, value| {
+                                app.settings.mono_size = value
+                            }),
+                        ),
+                    ],
+                ));
+
+                groups.push(settings_group(
+                    &theme,
+                    Some("样张"),
+                    vec![div()
+                        .px_3()
+                        .py_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(s.mono_size))
+                                .font_family(s.mono_font.clone())
+                                .text_color(theme.colors.foreground)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child("fn main() { let 定位 = 0O1lI; } // 汉字与数字的宽度"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.colors.muted_foreground)
+                                .child(format!("{} · {:.1} px", s.mono_font, s.mono_size)),
+                        )
+                        .into_any_element()],
+                ));
+
+                let font_dir_text = if s.font_dir.is_empty() {
+                    "未设置：只用系统已安装字体".to_string()
+                } else {
+                    truncate_path(&s.font_dir, 24)
+                };
+                groups.push(settings_group(
+                    &theme,
+                    Some("界面字号与额外字体"),
+                    vec![
+                        settings_row(
+                            &theme,
+                            "界面字号",
+                            Some("标签、状态栏、设置窗自身，10 – 22 px".into()),
+                            stepper("ui-size", entity, s.ui_size, 10.0, 22.0, |app, value| {
+                                app.settings.ui_size = value
+                            }),
+                        ),
+                        settings_row(
+                            &theme,
+                            "字体目录",
+                            Some(font_dir_text.into()),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child({
+                                    let entity = entity.clone();
+                                    Button::new("font-dir-pick")
+                                        .label("选择目录")
+                                        .small()
+                                        .on_click(move |_, _, cx| {
+                                            entity.update(cx, |app, cx| app.choose_font_dir(cx));
+                                        })
+                                })
+                                .child({
+                                    let entity = entity.clone();
+                                    Button::new("font-dir-clear")
+                                        .label("清除")
+                                        .small()
+                                        .ghost()
+                                        .on_click(move |_, window, cx| {
+                                            entity.update(cx, |app, cx| {
+                                                app.settings.font_dir.clear();
+                                                app.extra_fonts.clear();
+                                                app.refresh_mono_fonts(cx);
+                                                app.update_settings(window, cx);
+                                                app.notify_message(
+                                                    "已清除字体目录".to_string(),
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                }),
+                        ),
+                    ],
+                ));
+            }
+
+            SettingsPage::Editor => {
+                groups.push(settings_group(
+                    &theme,
+                    Some("显示"),
+                    vec![
+                        settings_row(
+                            &theme,
+                            "行号",
+                            Some("编辑器左侧的行号槽".into()),
+                            settings_switch("set-gutter", entity, s.show_line_numbers, |app, on| {
+                                app.settings.show_line_numbers = on
+                            }),
+                        ),
+                        settings_row(
+                            &theme,
+                            "自动换行",
+                            Some("长行折到可视宽度，不再横向滚动".into()),
+                            settings_switch("set-wrap", entity, s.wrap, |app, on| {
+                                app.settings.wrap = on
+                            }),
+                        ),
+                        settings_row(
+                            &theme,
+                            "空白字符",
+                            Some("把空格与制表符画成点，对齐一目了然".into()),
+                            settings_switch("set-whitespace", entity, s.show_whitespace, |app, on| {
+                                app.settings.show_whitespace = on
+                            }),
+                        ),
+                        settings_row(
+                            &theme,
+                            "打开文件时展开大纲",
+                            Some("右侧大纲默认展开".into()),
+                            settings_switch("set-outline", entity, s.outline_open, |app, on| {
+                                app.settings.outline_open = on
+                            }),
+                        ),
+                    ],
+                ));
+                groups.push(settings_group(
+                    &theme,
+                    Some("缩进"),
+                    vec![settings_row(
+                        &theme,
+                        "缩进宽度",
+                        Some("Tab 与自动缩进使用的空格数".into()),
+                        segmented(
+                            &theme,
+                            "tab-size",
+                            entity,
+                            &["2", "4", "8"],
+                            match s.tab_size {
+                                2 => 0,
+                                8 => 2,
+                                _ => 1,
+                            },
+                            |app, index| app.settings.tab_size = [2usize, 4, 8][index],
+                        ),
+                    )],
+                ));
+            }
+
+            SettingsPage::Preview => {
+                groups.push(settings_group(
+                    &theme,
+                    Some("默认状态"),
+                    vec![settings_row(
+                        &theme,
+                        "打开文件时显示预览",
+                        Some("Markdown 渲染 / 图片 / PDF".into()),
+                        settings_switch("set-preview", entity, s.preview_open, |app, on| {
+                            app.settings.preview_open = on
+                        }),
+                    )],
+                ));
+                let backdrop_labels: Vec<&'static str> =
+                    ImageBackdrop::all().iter().map(|mode| mode.label()).collect();
+                let backdrop_index = ImageBackdrop::all()
+                    .iter()
+                    .position(|mode| *mode == s.image_backdrop)
+                    .unwrap_or(0);
+                groups.push(settings_group(
+                    &theme,
+                    Some("图片"),
+                    vec![settings_row(
+                        &theme,
+                        "透明区域",
+                        Some("看图时透明部分铺什么".into()),
+                        segmented(
+                            &theme,
+                            "image-backdrop",
+                            entity,
+                            &backdrop_labels,
+                            backdrop_index,
+                            |app, index| app.settings.image_backdrop = ImageBackdrop::all()[index],
+                        ),
+                    )],
+                ));
+                let width_index = match s.preview_width.round() as i32 {
+                    0..=519 => 0,
+                    520..=639 => 1,
+                    640..=809 => 2,
+                    _ => 3,
+                };
+                groups.push(settings_group(
+                    &theme,
+                    Some("Markdown"),
+                    vec![settings_row(
+                        &theme,
+                        "预览栏宽度",
+                        Some("右侧 Markdown 栏的像素宽度".into()),
+                        segmented(
+                            &theme,
+                            "preview-width",
+                            entity,
+                            &["480", "560", "720", "900"],
+                            width_index,
+                            |app, index| app.settings.preview_width = [480.0, 560.0, 720.0, 900.0][index],
+                        ),
+                    )],
+                ));
+            }
+
+            SettingsPage::Files => {
+                let autosave_index = match s.autosave_seconds {
+                    0 => 0,
+                    1..=15 => 1,
+                    16..=45 => 2,
+                    _ => 3,
+                };
+                groups.push(settings_group(
+                    &theme,
+                    Some("保存"),
+                    vec![
+                        settings_row(
+                            &theme,
+                            "自动保存",
+                            Some("有未保存改动时，按间隔写回磁盘".into()),
+                            segmented(
+                                &theme,
+                                "autosave",
+                                entity,
+                                &["关闭", "10 秒", "30 秒", "60 秒"],
+                                autosave_index,
+                                |app, index| {
+                                    app.settings.autosave_seconds =
+                                        [0u32, 10, 30, 60][index]
+                                },
+                            ),
+                        ),
+                        settings_row(
+                            &theme,
+                            "提示外部修改",
+                            Some("文件被其它程序改动时在状态栏提醒".into()),
+                            settings_switch("set-reload", entity, s.auto_reload, |app, on| {
+                                app.settings.auto_reload = on
+                            }),
+                        ),
+                    ],
+                ));
+                groups.push(settings_group(
+                    &theme,
+                    Some("启动"),
+                    vec![settings_row(
+                        &theme,
+                        "恢复上次的文件",
+                        Some("下次启动时还原上次的标签与位置".into()),
+                        settings_switch("set-restore", entity, s.restore_session, |app, on| {
+                            app.settings.restore_session = on
+                        }),
+                    )],
+                ));
+
+                let shell_text = if self.shell_registered {
+                    "已注册「用 RustOpen 打开」".to_string()
+                } else {
+                    "尚未注册".to_string()
+                };
+                let (hotkey_label, capturing) = if self.capturing_hotkey {
+                    ("按下组合键…".to_string(), true)
+                } else if s.hotkey.is_empty() {
+                    ("未设置".to_string(), false)
+                } else {
+                    (s.hotkey.clone(), false)
+                };
+                groups.push(settings_group(
+                    &theme,
+                    Some("Windows 集成"),
+                    vec![
+                        settings_row(
+                            &theme,
+                            "右键菜单",
+                            Some(shell_text.into()),
+                            {
+                                let entity = entity.clone();
+                                Button::new("shell-reinstall")
+                                    .label("重新注册")
+                                    .small()
+                                    .on_click(move |_, _, cx| {
+                                        entity.update(cx, |app, cx| {
+                                            match crate::shellmenu::install() {
+                                                Ok(()) => {
+                                                    app.shell_registered = true;
+                                                    app.notify_message(
+                                                        "右键菜单已重新注册".to_string(),
+                                                        cx,
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    app.notify_message(
+                                                        format!("注册失败：{err}"),
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    })
+                            },
+                        ),
+                        settings_row(
+                            &theme,
+                            "全局热键",
+                            Some("在资源管理器里选中文件后按此键直接打开".into()),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child({
+                                    let entity = entity.clone();
+                                    Button::new("hotkey-capture")
+                                        .label(hotkey_label)
+                                        .small()
+                                        .when(capturing, |b| b.primary())
+                                        .on_click(move |_, _, cx| {
+                                            entity.update(cx, |app, cx| app.begin_hotkey_capture(cx));
+                                        })
+                                })
+                                .child({
+                                    let entity = entity.clone();
+                                    Button::new("hotkey-clear")
+                                        .label("清除")
+                                        .small()
+                                        .ghost()
+                                        .on_click(move |_, _, cx| {
+                                            entity.update(cx, |app, cx| {
+                                                app.capturing_hotkey = false;
+                                                app.settings.hotkey.clear();
+                                                app.register_hotkey("", cx);
+                                            });
+                                        })
+                                }),
+                        ),
+                    ],
+                ));
+            }
+
+            SettingsPage::Keys => {
+                let shortcuts: [(&'static str, &'static [&'static str]); 12] = [
+                    ("打开文件", &["Ctrl", "O"]),
+                    ("新建空白页", &["Ctrl", "N"]),
+                    ("保存", &["Ctrl", "S"]),
+                    ("另存为", &["Ctrl", "Shift", "S"]),
+                    ("关闭标签", &["Ctrl", "W"]),
+                    ("重新载入", &["Ctrl", "R"]),
+                    ("查找", &["Ctrl", "F"]),
+                    ("替换", &["Ctrl", "H"]),
+                    ("切换大纲", &["Ctrl", "B"]),
+                    ("切换预览", &["Ctrl", "P"]),
+                    ("格式化 JSON", &["Shift", "Alt", "F"]),
+                    ("打开设置", &["Ctrl", ","]),
+                ];
+                let rows = shortcuts
+                    .iter()
+                    .map(|(label, keys)| shortcut_row(&theme, label, keys))
+                    .collect::<Vec<_>>();
+                groups.push(settings_group(&theme, Some("全部快捷键"), rows));
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .children(groups)
+            .into_any_element()
+    }
+
+    fn confirm_dialog(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let (title, detail) = if self.pending_close {
+            let count = self.docs.iter().filter(|d| d.dirty).count();
+            (
+                "还有未保存的修改".to_string(),
+                format!("{count} 个文档没有保存，退出后会丢失。"),
+            )
+        } else {
+            let index = self.pending_close_tab.unwrap_or(0);
+            let name = self
+                .docs
+                .get(index)
+                .map(|d| d.title.clone())
+                .unwrap_or_default();
+            ("未保存的修改".to_string(), format!("「{name}」没有保存。"))
+        };
+
+        let save_label = if self.pending_close {
+            "全部保存"
+        } else {
+            "保存"
+        };
+        let close_entity = entity.clone();
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.colors.overlay)
+            .child(
+                div()
+                    .w(px(420.0))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .rounded_lg()
+                    .bg(theme.colors.popover)
+                    .border_1()
+                    .border_color(theme.colors.border)
+                    .child(div().text_lg().child(title))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.colors.muted_foreground)
+                            .child(detail),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(Button::new("取消").label("取消").small().on_click({
+                                let entity = entity.clone();
+                                move |_, _, cx| {
+                                    entity.update(cx, |app, cx| {
+                                        app.pending_close = false;
+                                        app.pending_close_tab = None;
+                                        cx.notify();
+                                    });
+                                }
+                            }))
+                            .child(Button::new("不保存").label("不保存").small().on_click({
+                                let entity = entity.clone();
+                                move |_, window, cx| {
+                                    entity.update(cx, |app, cx| {
+                                        if app.pending_close {
+                                            app.discard_all_and_close(window, cx);
+                                        } else if let Some(index) = app.pending_close_tab.take() {
+                                            app.docs[index].dirty = false;
+                                            app.close_tab_now(index, cx);
+                                        }
+                                    });
+                                }
+                            }))
+                            .child(
+                                Button::new(save_label)
+                                    .label(save_label)
+                                    .small()
+                                    .primary()
+                                    .on_click({
+                                        let close_entity = close_entity.clone();
+                                        move |_, window, cx| {
+                                            close_entity.update(cx, |app, cx| {
+                                                if app.pending_close {
+                                                    app.save_all_and_close(window, cx);
+                                                } else if let Some(index) = app.pending_close_tab {
+                                                    if app.save_doc(index, cx) {
+                                                        app.pending_close_tab = None;
+                                                        app.close_tab_now(index, cx);
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for RustOpenApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drain_pending(window, cx);
+        if !self.pending_actions.is_empty() {
+            for action in std::mem::take(&mut self.pending_actions) {
+                match action {
+                    PendingAction::Open(path) => self.open_path(&path, window, cx),
+                    PendingAction::FontDir(path) => {
+                        self.settings.font_dir = path.display().to_string();
+                        self.update_settings(window, cx);
+                        self.apply_font_dir(cx);
+                    }
+                    PendingAction::SaveAsTo(index, path) => {
+                        self.save_doc_to(index, &path, window, cx)
+                    }
+                }
+            }
+        }
+        // 等宽字体下拉：候选列表与选中值都来自设置，只在设置面板开着时需要。
+        if self.show_settings {
+            self.sync_font_select(window, cx);
+        }
+        // active 可能因关闭标签而越界：先夹住，避免 render 里索引 panic。
+        if self.docs.is_empty() {
+            self.active = 0;
+        } else {
+            self.active = self.active.min(self.docs.len() - 1);
+        }
+        window.set_window_title(&self.window_title());
+
+        let entity = cx.entity();
+        let theme = cx.theme().clone();
+        let active_kind = self.docs.get(self.active).map(|d| d.kind);
+        let image_active = active_kind == Some(DocKind::Image);
+        let markdown_active = active_kind == Some(DocKind::Markdown);
+        let show_preview = markdown_active && self.preview_open;
+
+        // 记录内容区可视尺寸：图片 / PDF 的滚动范围与「适应」都靠它。
+        let viewport = window.viewport_size();
+        let mut vw = f32::from(viewport.width) - 24.0;
+        if self.folder.is_some() {
+            vw -= 280.0;
+        }
+        if self.outline_open && !image_active {
+            vw -= 220.0;
+        }
+        self.viewport_w = vw.max(160.0);
+        self.viewport_h = (f32::from(viewport.height) - 32.0 - 34.0 - 26.0).max(160.0);
+
+        let body: AnyElement = if self.docs.is_empty() {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(
+                    div()
+                        .text_lg()
+                        .text_color(theme.colors.foreground)
+                        .child("把文件拖进窗口"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.colors.muted_foreground)
+                        .child("或者用下面的方式打开"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(kbd(&theme, "Ctrl O", "打开文件"))
+                        .child(kbd(&theme, "Ctrl N", "新建"))
+                        .child(kbd(&theme, "Ctrl F", "查找")),
+                )
+                .into_any_element()
+        } else if image_active {
+            let doc = &self.docs[self.active];
+            self.image_view(&entity, cx, doc)
+        } else if active_kind == Some(DocKind::Pdf) {
+            let doc = &self.docs[self.active];
+            self.pdf_view(cx, doc)
+        } else {
+            let find_panel = if self.find.open {
+                Some(self.find_panel(&entity, cx))
+            } else {
+                None
+            };
+            let editor = self.docs[self.active].editor.clone();
+            let preview = if show_preview {
+                Some(self.preview_view(&self.docs[self.active], cx))
+            } else {
+                None
+            };
+            div()
+                .flex()
+                .size_full()
+                .min_h_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .children(find_panel)
+                        .child(match &editor {
+                            Some(editor) => div()
+                                .flex_1()
+                                .h_full()
+                                .min_h_0()
+                                .w_full()
+                                .child(Editor::new(editor).h_full())
+                                .into_any_element(),
+                            None => div().into_any_element(),
+                        }),
+                )
+                .children(preview)
+                .into_any_element()
+        };
+
+        let folder_panel = if self.folder.is_some() {
+            Some(self.folder_panel(&entity, cx))
+        } else {
+            None
+        };
+
+        let mut root = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(theme.colors.background)
+            .text_color(theme.colors.foreground)
+            .track_focus(&self.focus)
+            .on_key_down({
+                let entity = entity.clone();
+                move |event: &KeyDownEvent, window, cx| {
+                    entity.update(cx, |app, cx| {
+                        app.handle_shortcut(event, window, cx);
+                    });
+                }
+            })
+            .on_drop::<ExternalPaths>({
+                let entity = entity.clone();
+                move |paths: &ExternalPaths, window, cx| {
+                    entity.update(cx, |app, cx| {
+                        for path in paths.paths() {
+                            app.open_path(path, window, cx);
+                        }
+                    });
+                }
+            })
+            .child(self.menu_bar(&entity, cx))
+            .child(self.tabs(&entity, cx))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .on_mouse_down(MouseButton::Left, {
+                        let entity = entity.clone();
+                        move |_, _, cx| {
+                            entity.update(cx, |app, cx| {
+                                if app.menu.is_some() {
+                                    app.menu = None;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .children(folder_panel)
+                    .when(self.outline_open && !image_active, |el| {
+                        el.child(self.outline_panel(&entity, cx))
+                    })
+                    .child(div().flex().flex_1().min_w_0().child(body))
+                    // 提示浮层贴右下角：贴在顶部会盖住查找面板，
+                    // 贴底部又不会挡住正在读的正文。
+                    .when(!self.message.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .right(px(12.0))
+                                .bottom(px(10.0))
+                                .flex()
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(theme.colors.popover)
+                                        .border_1()
+                                        .border_color(theme.colors.border)
+                                        .text_xs()
+                                        .text_color(theme.colors.foreground)
+                                        .child(self.message.clone()),
+                                ),
+                        )
+                    }),
+            )
+            .child(self.status_bar(cx));
+
+        if self.menu.is_some() {
+            root = root.child(self.menu_overlay(&entity, cx));
+        }
+        if self.show_settings {
+            root = root.child(self.settings_panel(&entity, cx));
+        }
+        if self.pending_close || self.pending_close_tab.is_some() {
+            root = root.child(self.confirm_dialog(&entity, cx));
+        }
+        root
+    }
+}
+
+// -------------------------------------------------------------------- 小组件
+
+/// 让 Windows 自绘的标题栏跟随应用的深浅色。
+///
+/// GPUI 只画客户区，标题栏由 DWM 画，默认恒为浅色；深色主题下会顶上一条
+/// 白边，割裂得厉害。`DWMWA_USE_IMMERSIVE_DARK_MODE` 在 Win10 1903+ 可用，
+/// 老系统上调用失败也没有副作用，直接忽略。
+fn sync_native_chrome(window: &mut Window, dark: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(&*window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+
+    let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    let (caption, border, text) = look::window_frame(dark);
+
+    // DWM 的四个属性都是 4 字节整数；COLORREF 是 0x00BBGGRR，
+    // 和别处用的 0xRRGGBB 差一次字节序，必须转。
+    let colorref = |rgb: u32| -> i32 {
+        let (r, g, b) = ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+        ((b << 16) | (g << 8) | r) as i32
+    };
+
+    let immersive: i32 = i32::from(dark);
+    let caption = colorref(caption);
+    let border = colorref(border);
+    let text = colorref(text);
+
+    // 这些属性 Win11 才有；Win10 上调用返回失败，不影响任何东西。
+    unsafe {
+        use windows_sys::Win32::Graphics::Dwm::*;
+        let set = |attribute: DWMWINDOWATTRIBUTE, value: &i32| {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute as u32,
+                value as *const i32 as *const core::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        };
+        set(DWMWA_USE_IMMERSIVE_DARK_MODE, &immersive);
+        set(DWMWA_CAPTION_COLOR, &caption);
+        set(DWMWA_BORDER_COLOR, &border);
+        set(DWMWA_TEXT_COLOR, &text);
+    }
+}
+
+/// 快捷键提示：键帽 + 说明，空状态里用来说明怎么开始。
+fn kbd(theme: &Theme, keys: &str, label: &str) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .bg(theme.colors.secondary)
+                .border_1()
+                .border_color(theme.colors.border)
+                .text_size(px(11.0))
+                .text_color(theme.colors.muted_foreground)
+                .child(keys.to_string()),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme.colors.muted_foreground)
+                .child(label.to_string()),
+        )
+        .into_any_element()
+}
+
+/// 左栏导航项：高 32，活动项用 2px 朱红竖条 + 面板底色标出来。
+fn settings_nav_item(
+    theme: &Theme,
+    entity: &Entity<RustOpenApp>,
+    page: SettingsPage,
+    active: bool,
+) -> AnyElement {
+    let entity = entity.clone();
+    div()
+        .id(format!("settings-tab-{}", page.label()))
+        .h(px(32.0))
+        .px_2()
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded_md()
+        .cursor_pointer()
+        .when(active, |this| this.bg(theme.colors.list_active))
+        .hover(|this| this.bg(theme.colors.list_hover))
+        .child(
+            div()
+                .w(px(2.0))
+                .h(px(16.0))
+                .rounded_sm()
+                .when(active, |this| this.bg(rgb(ACCENT))),
+        )
+        .child(
+            div()
+                .text_sm()
+                .when(active, |this| this.text_color(theme.colors.foreground))
+                .child(page.label()),
+        )
+        .on_click(move |_, _, cx| {
+            entity.update(cx, |app, cx| {
+                if app.settings_page != page {
+                    app.settings_page = page;
+                    cx.notify();
+                }
+            });
+        })
+        .into_any_element()
+}
+
+/// 一组设置：一张卡片，行与行之间插一条 1px 细线，行自己不带边框。
+fn settings_group(
+    theme: &Theme,
+    title: Option<&'static str>,
+    rows: Vec<AnyElement>,
+) -> AnyElement {
+    let mut card = div()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.colors.border)
+        .overflow_hidden()
+        .flex()
+        .flex_col();
+
+    if let Some(title) = title {
+        card = card.child(
+            div()
+                .px_3()
+                .py_2()
+                .bg(theme.colors.muted)
+                .text_xs()
+                .text_color(theme.colors.muted_foreground)
+                .child(title),
+        );
+        if !rows.is_empty() {
+            card = card.child(div().h(px(1.0)).flex_shrink_0().bg(theme.colors.border));
+        }
+    }
+
+    for (index, row) in rows.into_iter().enumerate() {
+        if index > 0 {
+            card = card.child(div().h(px(1.0)).flex_shrink_0().bg(theme.colors.border));
+        }
+        card = card.child(row);
+    }
+
+    card.into_any_element()
+}
+
+/// 一行设置：左边「标签 + 一句解释」，右边控件。
+fn settings_row(
+    theme: &Theme,
+    label: &'static str,
+    desc: Option<SharedString>,
+    control: impl IntoElement,
+) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .min_h(px(44.0))
+        .px_3()
+        .py_2()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .gap(px(1.0))
+                .min_w_0()
+                .child(
+                    div()
+                        .text_sm()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(label),
+                )
+                .when_some(desc, |this, desc| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.colors.muted_foreground)
+                            .max_w(px(268.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(desc),
+                    )
+                }),
+        )
+        .child(div().flex_shrink_0().flex().items_center().child(control))
+        .into_any_element()
+}
+
+/// 开关行：Switch 只负责写一个字段，保存与重绘集中在这里。
+fn settings_switch(
+    id: &'static str,
+    entity: &Entity<RustOpenApp>,
+    on: bool,
+    change: fn(&mut RustOpenApp, bool),
+) -> Switch {
+    let entity = entity.clone();
+    Switch::new(id)
+        .checked(on)
+        .on_click(move |checked: &bool, window, cx| {
+            entity.update(cx, |app, cx| {
+                change(app, *checked);
+                app.update_settings(window, cx);
+            });
+        })
+}
+
+/// 互斥选项：分段按钮。索引 → 值由调用方决定。
+fn segmented<F>(
+    theme: &Theme,
+    id: &'static str,
+    entity: &Entity<RustOpenApp>,
+    labels: &[&'static str],
+    selected: usize,
+    apply: F,
+) -> AnyElement
+where
+    F: Fn(&mut RustOpenApp, usize) + 'static,
+{
+    // 分段控件自己画：ButtonGroup 的选中态只写无障碍信息，视觉上分不出选谁。
+    // 轨道用 muted 底，选中项用朱红实心块，两个主题下都一眼看清。
+    let entity = entity.clone();
+    let apply = std::rc::Rc::new(apply);
+    let mut track = div()
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .flex_shrink_0()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.colors.border)
+        .bg(theme.colors.muted);
+    for (index, label) in labels.iter().enumerate() {
+        let is_on = selected == index;
+        let entity = entity.clone();
+        let apply = apply.clone();
+        track = track.child(
+            div()
+                .id(format!("{id}-{index}"))
+                .h(px(24.0))
+                .px_2()
+                .min_w(px(40.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_xs()
+                .when(is_on, |this| {
+                    this.bg(rgb(ACCENT)).text_color(rgb(0xFFFFFF))
+                })
+                .when(!is_on, |this| {
+                    this.text_color(theme.colors.muted_foreground)
+                        .hover(|this| this.text_color(theme.colors.foreground))
+                })
+                .child(*label)
+                .on_click(move |_, window, cx| {
+                    entity.update(cx, |app, cx| {
+                        apply(app, index);
+                        app.update_settings(window, cx);
+                    });
+                }),
+        );
+    }
+    track.into_any_element()
+}
+
+/// 配色单选项：左侧活动点 + 名称，右侧真实色板缩略。
+fn settings_choice(
+    theme: &Theme,
+    entity: &Entity<RustOpenApp>,
+    id: String,
+    label: &'static str,
+    selected: bool,
+    preview: AnyElement,
+    apply: impl Fn(&mut RustOpenApp) + 'static,
+) -> AnyElement {
+    let click = id.clone();
+    let entity = entity.clone();
+    div()
+        .id(click)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .min_h(px(44.0))
+        .px_3()
+        .py_2()
+        .cursor_pointer()
+        .when(selected, |this| this.bg(theme.colors.list_active))
+        .hover(|this| this.bg(theme.colors.list_hover))
+        .child(
+            div()
+                .w(px(14.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(ACCENT))
+                        .child(if selected { "✓" } else { "" }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(div().text_sm().child(label)),
+        )
+        .child(div().flex_shrink_0().child(preview))
+        .on_click(move |_, window, cx| {
+            entity.update(cx, |app, cx| {
+                apply(app);
+                app.update_settings(window, cx);
+            });
+        })
+        .into_any_element()
+}
+
+/// 代码配色的色板：底色 / 正文 / 关键字 / 字符串。
+/// 配色速览里的一枚色块：色卡 + 名称，用来一句话看懂当前主题。
+fn palette_chip(theme: &Theme, label: &'static str, color: Hsla) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .gap_1()
+        .child(
+            div()
+                .h(px(28.0))
+                .w_full()
+                .rounded_sm()
+                .border_1()
+                .border_color(theme.colors.border)
+                .bg(color),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.colors.muted_foreground)
+                .child(label),
+        )
+        .into_any_element()
+}
+
+fn code_swatch(theme: &Theme, colors: [u32; 4]) -> AnyElement {
+    div()
+        .w(px(56.0))
+        .h(px(26.0))
+        .flex_shrink_0()
+        .flex()
+        .rounded_sm()
+        .overflow_hidden()
+        .border_1()
+        .border_color(theme.colors.border)
+        .child(div().flex_1().bg(rgb(colors[0])))
+        .child(div().w(px(10.0)).bg(rgb(colors[1])))
+        .child(div().w(px(10.0)).bg(rgb(colors[2])))
+        .child(div().w(px(10.0)).bg(rgb(colors[3])))
+        .into_any_element()
+}
+
+/// 快捷键表的一行：动作名在左，键帽在右。
+fn shortcut_row(theme: &Theme, label: &'static str, keys: &'static [&'static str]) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .min_h(px(40.0))
+        .px_3()
+        .py_2()
+        .child(div().text_sm().child(label))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(3.0))
+                .children(keys.iter().map(|key| keycap(theme, *key))),
+        )
+        .into_any_element()
+}
+
+fn keycap(theme: &Theme, keys: &str) -> AnyElement {
+    div()
+        .px_1()
+        .py(px(1.0))
+        .rounded_sm()
+        .border_1()
+        .border_color(theme.colors.border)
+        .bg(theme.colors.secondary)
+        .text_xs()
+        .text_color(theme.colors.muted_foreground)
+        .child(keys.to_string())
+        .into_any_element()
+}
+
+fn stepper(
+    id: &'static str,
+    entity: &Entity<RustOpenApp>,
+    value: f32,
+    min: f32,
+    max: f32,
+    set: fn(&mut RustOpenApp, f32),
+) -> AnyElement {
+    let entity_down = entity.clone();
+    let entity_up = entity.clone();
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            Button::new(format!("{id}-down"))
+                .label("−")
+                .small()
+                .on_click(move |_, window, cx| {
+                    entity_down.update(cx, |app, cx| {
+                        let next = (value - 0.5).clamp(min, max);
+                        set(app, next);
+                        app.update_settings(window, cx);
+                    });
+                }),
+        )
+        .child(div().w(px(36.0)).text_sm().child(format!("{value:.1}")))
+        .child(
+            Button::new(format!("{id}-up"))
+                .label("+")
+                .small()
+                .on_click(move |_, window, cx| {
+                    entity_up.update(cx, |app, cx| {
+                        let next = (value + 0.5).clamp(min, max);
+                        set(app, next);
+                        app.update_settings(window, cx);
+                    });
+                }),
+        )
+        .into_any_element()
+}
+
+/// 棋盘格：直接画方块，不依赖任何贴图资源。
+fn checkerboard() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |bounds, _, window, _cx| {
+            let cell = px(16.0);
+            let cols = (bounds.size.width / cell).ceil() as i32;
+            let rows = (bounds.size.height / cell).ceil() as i32;
+            for y in 0..rows {
+                for x in 0..cols {
+                    if (x + y) % 2 == 0 {
+                        continue;
+                    }
+                    let origin = bounds.origin + point(cell * x as f32, cell * y as f32);
+                    let cell_bounds = Bounds {
+                        origin,
+                        size: size(cell, cell),
+                    };
+                    window.paint_quad(fill(cell_bounds, rgb(0xE7E9EE)));
+                }
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+fn truncate_path(path: &str, max: usize) -> String {
+    let path = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix(r"\\.\"))
+        .unwrap_or(path);
+    let count = path.chars().count();
+    if count <= max {
+        return path.to_string();
+    }
+    let head: String = path.chars().take(max / 2 - 1).collect();
+    let tail: String = path.chars().skip(count - (max / 2 - 1)).collect();
+    format!("{head}…{tail}")
+}
+
+
+/// 名字结尾连续出现的 ASCII 字母（小写化），用于识别「扩展名粘在名字后面」的文件。
+fn trailing_letters(name: &str) -> String {
+    name.chars()
+        .rev()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<Vec<char>>()
+        .into_iter()
+        .rev()
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// 新建空白文档的默认名字：`空白-1`、`空白-2`……
+/// 取已有编号的最大值 + 1，所以关掉一个再新建不会重号。
+fn next_untitled_title<'a>(titles: impl Iterator<Item = &'a str>) -> String {
+    let mut max = 0usize;
+    for title in titles {
+        let rest = match title.strip_prefix("空白-").or_else(|| title.strip_prefix("未命名-")) {
+            Some(rest) => rest,
+            None => continue,
+        };
+        if let Ok(n) = rest.parse::<usize>() {
+            max = max.max(n);
+        }
+    }
+    format!("空白-{}", max + 1)
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::trailing_letters;
+
+    #[test]
+    fn picks_letters_stuck_to_the_end_of_a_name() {
+        assert_eq!(trailing_letters("综合体检-税务风险通用版json"), "json");
+        assert_eq!(trailing_letters("notes.md"), "md");
+        assert_eq!(trailing_letters("README"), "readme");
+        assert_eq!(trailing_letters("2026-12-04"), "");
+    }
+
+    #[test]
+    fn untitled_titles_count_up() {
+        use super::next_untitled_title;
+        let none: Vec<&str> = Vec::new();
+        assert_eq!(next_untitled_title(none.into_iter()), "空白-1");
+        assert_eq!(
+            next_untitled_title(["空白-1", "demo.rs", "空白-2"].into_iter()),
+            "空白-3"
+        );
+        // 关掉 2 号后再新建：仍然接着最大编号往下走，不重号。
+        assert_eq!(next_untitled_title(["空白-1", "空白-3"].into_iter()), "空白-4");
+        // 兼容旧版本留下的名字。
+        assert_eq!(next_untitled_title(["未命名-1"].into_iter()), "空白-2");
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

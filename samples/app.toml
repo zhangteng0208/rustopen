@@ -1,0 +1,33 @@
+# RustOpen 配置示例（TOML）
+
+[app]
+name = "RustOpen"
+version = "0.1.0"
+language = "zh-CN"
+
+[editor]
+font_family = "Consolas"
+font_size = 13.5
+show_line_numbers = true
+highlight = true
+folds = true
+tab_width = 4
+
+[editor.colors]
+background = "#14171C"
+panel = "#1B2027"
+text = "#D6DDE7"
+accent = "#6EA8FE"
+
+[window]
+width = 1320
+height = 840
+remember_position = true
+
+[[recent]]
+path = "samples/demo.rs"
+pinned = true
+
+[[recent]]
+path = "samples/notes.md"
+pinned = false

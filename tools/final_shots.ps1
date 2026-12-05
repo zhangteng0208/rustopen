@@ -1,0 +1,36 @@
+$root = "E:\RustNote"
+$exe = "$root\target\release\rustopen.exe"
+$json = "$env:APPDATA\RustOpen\settings.json"
+
+function Write-Settings([string]$theme, [string]$backdrop = "plain") {
+  $dir = Split-Path $json
+  if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+  $obj = [ordered]@{
+    ui_theme = $theme; code_theme = "warm"; mono_font = "Consolas"; mono_size = 13.5
+    ui_font = "Segoe UI"; ui_size = 14.0; show_line_numbers = $true; tab_size = 4
+    wrap = $false; image_backdrop = $backdrop; outline_open = $false; preview_open = $true
+    show_whitespace = $false
+  }
+  [IO.File]::WriteAllText($json, ($obj | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Shot([string]$name, [string[]]$files, [switch]$Settings, [string]$theme = "light", [string]$backdrop = "plain") {
+  Get-Process rustopen -ErrorAction SilentlyContinue | Stop-Process -Force
+  Start-Sleep -Milliseconds 900
+  Write-Settings $theme $backdrop
+  if ($Settings) { $env:RN_SETTINGS = "1" } else { Remove-Item Env:\RN_SETTINGS -ErrorAction SilentlyContinue }
+  Start-Process $exe -ArgumentList $files | Out-Null
+  Start-Sleep -Seconds 9
+  & powershell -NoProfile -File "$root\tools\shot.ps1" -Out "$root\docs\$name" -PrintWindow
+  Get-Process rustopen -ErrorAction SilentlyContinue | Stop-Process -Force
+  Start-Sleep -Milliseconds 800
+}
+
+Shot "ui-light.png" @("$root\samples\demo.rs")
+Shot "ui-markdown.png" @("$root\samples\notes.md")
+Shot "ui-image.png" @("$root\docs\ui-light.png") -backdrop checker
+Shot "settings-light.png" @("$root\samples\demo.rs") -Settings
+Shot "settings-dark.png" @("$root\samples\demo.rs") -Settings -theme dark
+Shot "ui-dark.png" @("$root\samples\demo.rs") -theme dark
+Write-Settings "light"
+"done"

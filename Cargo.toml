@@ -1,0 +1,72 @@
+[package]
+name = "rustopen"
+version = "0.2.0"
+edition = "2021"
+description = "RustOpen - open any everyday text, code, config or Markdown file in one fast native Windows window"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.15.3"
+gpui-kit = { version = "0.12", default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+    "tree-sitter",
+    "tree-sitter-rust",
+    "tree-sitter-markdown",
+    "tree-sitter-python",
+    "tree-sitter-javascript",
+    "tree-sitter-typescript",
+    "tree-sitter-html",
+    "tree-sitter-css",
+    "tree-sitter-bash",
+    "tree-sitter-toml",
+    "tree-sitter-yaml",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-csharp",
+    "tree-sitter-go",
+    "tree-sitter-java",
+    "tree-sitter-lua",
+    "tree-sitter-sql",
+    "tree-sitter-make",
+    "tree-sitter-diff",
+    "tree-sitter-cmake",
+    "tree-sitter-proto",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Globalization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_Graphics_Dwm",
+] }
+raw-window-handle = "0.6"
+# Windows 自带的 PDF 渲染器（Windows.Data.Pdf），用于 PDF 预览。
+windows = { version = "0.61", features = [
+    "Foundation",
+    "Data_Pdf",
+    "Storage",
+    "Storage_Streams",
+    # 全局热键 + 读取资源管理器选中项
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Accessibility", "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true
+

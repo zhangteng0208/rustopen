@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="480" viewBox="0 0 1600 480">
+  
+  <g transform="translate(96,64) scale(0.34)"><g stroke="#D4D6DA" stroke-width="54" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M 446.00 262.00 C 397.90 262.00 372.00 282.62 372.00 299.50 L 372.00 454.50 C 372.00 496.88 344.10 483.12 310.00 512.00 C 344.10 540.88 372.00 527.12 372.00 569.50 L 372.00 724.50 C 372.00 741.38 397.90 762.00 446.00 762.00"/>
+  <path d="M 578.00 262.00 C 626.10 262.00 652.00 282.62 652.00 299.50 L 652.00 454.50 C 652.00 496.88 679.90 483.12 714.00 512.00 C 679.90 540.88 652.00 527.12 652.00 569.50 L 652.00 724.50 C 652.00 741.38 626.10 762.00 578.00 762.00"/>
+  </g>
+  <rect x="484.00" y="404.00" width="56.00" height="216.00" rx="28.00" fill="#E9A13B"/></g>
+  <text x="480" y="286" font-family="Consolas, 'Cascadia Mono', monospace" font-size="132"
+        letter-spacing="4" fill="#D4D6DA">Rust<tspan fill="#E9A13B">Open</tspan></text>
+</svg>

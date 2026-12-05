@@ -1,0 +1,23 @@
+{
+  "name": "RustOpen",
+  "version": "0.1.0",
+  "features": ["syntax-highlight", "code-folding", "markdown-preview"],
+  "window": {
+    "width": 1320,
+    "height": 840,
+    "theme": "dark"
+  },
+  "languages": {
+    "rust": { "ext": ["rs"] },
+    "json": { "ext": ["json"], "strict": true },
+    "markdown": { "ext": ["md", "markdown"] }
+  },
+  "limits": {
+    "max_bytes": 2000000,
+    "highlight_over_bytes": 600000,
+    "recent_files": 12
+  },
+  "enabled": true,
+  "note": "这个文件用来检查 JSON 的高亮与折叠：对象、数组、键值、数字、布尔都能区分颜色。",
+  "escaped": "包含 \"转义引号\" 与换行\n以及反斜杠 \\ 的字符串"
+}

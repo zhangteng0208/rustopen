@@ -1,0 +1,680 @@
+// ------------------------------------------------------------- 设置窗口
+
+    /// 设置窗口：左栏导航 + 右栏单页表单。
+    ///
+    /// 布局取舍（性能与体验各让一步的地方）：
+    /// - 固定 904×624，不随窗口尺寸抖动；正文只构建**当前页**，单帧元素数从
+    ///   「全部设置项堆在一列」降到「一屏十来个」，切页即换子树；
+    /// - 标题栏与操作栏常驻，正文独立滚动：`完成` 永远在原地，不用滚到底；
+    /// - 每一行都是「标签 + 一句解释 + 右侧控件」：开关用 Switch，互斥选项用
+    ///   分段按钮，配色用带真实色板的单选行，字号用步进器 —— 一眼能扫、一击能改。
+    fn settings_panel(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let page = self.settings_page;
+
+        let rail = div()
+            .w(px(212.0))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(theme.colors.sidebar)
+            .border_r_1()
+            .border_color(theme.colors.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .px_4()
+                    .pt_4()
+                    .pb_4()
+                    .child(div().text_size(px(15.0)).child("设置"))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.colors.muted_foreground)
+                            .child("改动即时生效并自动保存"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .px_2()
+                    .children(SettingsPage::ALL.iter().map(|item| {
+                        settings_nav_item(&theme, entity, *item, *item == page)
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .px_4()
+                    .pt_3()
+                    .pb_4()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.colors.muted_foreground)
+                            .child(format!("RustOpen {}", env!("CARGO_PKG_VERSION"))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.colors.muted_foreground)
+                            .child("Esc 关闭 · Ctrl+, 呼出"),
+                    ),
+            );
+
+        let header = div()
+            .h(px(56.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px_5()
+            .border_b_1()
+            .border_color(theme.colors.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(div().text_size(px(13.0)).child(page.label()))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.colors.muted_foreground)
+                            .child(page.hint()),
+                    ),
+            )
+            .child({
+                let entity = entity.clone();
+                Button::new("settings-close")
+                    .label("✕")
+                    .small()
+                    .ghost()
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |app, cx| {
+                            app.show_settings = false;
+                            cx.notify();
+                        });
+                    })
+            });
+
+        let body = self.settings_page_body(entity, cx);
+
+        let footer = div()
+            .h(px(58.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px_5()
+            .border_t_1()
+            .border_color(theme.colors.border)
+            .bg(theme.colors.sidebar)
+            .child(kbd(&theme, "Ctrl ,", "随时打开设置"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(page != SettingsPage::Keys, |this| {
+                        let entity = entity.clone();
+                        this.child(
+                            Button::new("settings-reset")
+                                .label("恢复本页默认")
+                                .small()
+                                .ghost()
+                                .on_click(move |_, window, cx| {
+                                    entity
+                                        .update(cx, |app, cx| app.reset_settings_page(window, cx));
+                                }),
+                        )
+                    })
+                    .child({
+                        let entity = entity.clone();
+                        Button::new("settings-done")
+                            .label("完成")
+                            .small()
+                            .primary()
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |app, cx| {
+                                    app.show_settings = false;
+                                    cx.notify();
+                                });
+                            })
+                    }),
+            );
+
+        let column = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .h_full()
+                            .overflow_y_scrollbar()
+                            .id(format!("settings-scroll-{}", page.label()))
+                            .child(
+                                div()
+                                    .px_5()
+                                    .py_4()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_4()
+                                    .child(body),
+                            ),
+                    ),
+            )
+            .child(footer);
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(theme.colors.overlay)
+            .child(
+                div()
+                    .w(px(904.0))
+                    .h(px(624.0))
+                    .max_w_full()
+                    .max_h_full()
+                    .flex()
+                    .overflow_hidden()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.colors.border)
+                    .bg(theme.colors.popover)
+                    .child(rail)
+                    .child(column),
+            )
+            .into_any_element()
+    }
+
+    /// 只构建当前页的表单内容。
+    fn settings_page_body(
+        &self,
+        entity: &Entity<Self>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let s = &self.settings;
+        let dark = s.ui_theme == UiTheme::Dark;
+        let mut groups: Vec<AnyElement> = Vec::new();
+
+        match self.settings_page {
+            SettingsPage::Appearance => {
+                groups.push(settings_group(
+                    &theme,
+                    Some("界面主题"),
+                    vec![settings_row(
+                        &theme,
+                        "主题模式",
+                        Some("浅色：白底 + 朱红；深色：石墨底，夜里不刺眼".into()),
+                        segmented(
+                            "ui-theme",
+                            entity,
+                            &["浅色", "深色"],
+                            if dark { 1 } else { 0 },
+                            |app, index| app.settings.ui_theme = UiTheme::all()[index],
+                        ),
+                    )],
+                ));
+
+                let rows = CodeTheme::all()
+                    .iter()
+                    .map(|scheme| {
+                        let scheme = *scheme;
+                        let selected = s.code_theme == scheme;
+                        settings_choice(
+                            &theme,
+                            entity,
+                            format!("code-theme-{}", scheme.label()),
+                            scheme.label(),
+                            selected,
+                            code_swatch(&theme, codetheme::swatches(scheme, dark)),
+                            move |app| app.settings.code_theme = scheme,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                groups.push(settings_group(&theme, Some("代码配色"), rows));
+            }
+
+            SettingsPage::Typography => {
+                let mono_font = div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child({
+                        let entity = entity.clone();
+                        Button::new("mono-font-prev")
+                            .label("‹")
+                            .small()
+                            .on_click(move |_, window, cx| {
+                                entity.update(cx, |app, cx| app.cycle_mono_font(-1, window, cx));
+                            })
+                    })
+                    .child(
+                        div()
+                            .w(px(150.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_sm()
+                            .child(s.mono_font.clone()),
+                    )
+                    .child({
+                        let entity = entity.clone();
+                        Button::new("mono-font-next")
+                            .label("›")
+                            .small()
+                            .on_click(move |_, window, cx| {
+                                entity.update(cx, |app, cx| app.cycle_mono_font(1, window, cx));
+                            })
+                    });
+
+                groups.push(settings_group(
+                    &theme,
+                    Some("等宽字体（代码）"),
+                    vec![
+                        settings_row(
+                            &theme,
+                            "字体",
+                            Some(format!("共 {} 个可选，‹ › 逐个切换", self.mono_fonts.len()).into()),
+                            mono_font,
+                        ),
+                        settings_row(
+                            &theme,
+                            "字号",
+                            Some("代码正文字号，9 – 32 px".into()),
+                            stepper("mono-size", entity, s.mono_size, 9.0, 32.0, |app, value| {
+                                app.settings.mono_size = value
+                            }),
+                        ),
+                    ],
+                ));
+
+                groups.push(settings_group(
+                    &theme,
+                    Some("样张"),
+                    vec![div()
+                        .px_3()
+                        .py_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(s.mono_size))
+                                .font_family(s.mono_font.clone())
+                                .text_color(theme.colors.foreground)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child("fn main() { let 定位 = 0O1lI; } // 汉字与数字的宽度"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.colors.muted_foreground)
+                                .child(format!("{} · {:.1} px", s.mono_font, s.mono_size)),
+                        )
+                        .into_any_element()],
+                ));
+
+                let font_dir_text = if s.font_dir.is_empty() {
+                    "未设置：只用系统已安装字体".to_string()
+                } else {
+                    truncate_path(&s.font_dir, 48)
+                };
+                groups.push(settings_group(
+                    &theme,
+                    Some("界面字号与额外字体"),
+                    vec![
+                        settings_row(
+                            &theme,
+                            "界面字号",
+                            Some("标签、状态栏、设置窗自身，10 – 22 px".into()),
+                            stepper("ui-size", entity, s.ui_size, 10.0, 22.0, |app, value| {
+                                app.settings.ui_size = value
+                            }),
+                        ),
+                        settings_row(
+                            &theme,
+                            "字体目录",
+                            Some(font_dir_text.into()),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child({
+                                    let entity = entity.clone();
+                                    Button::new("font-dir-pick")
+                                        .label("选择目录")
+                                        .small()
+                                        .on_click(move |_, _, cx| {
+                                            entity.update(cx, |app, cx| app.choose_font_dir(cx));
+                                        })
+                                })
+                                .child({
+                                    let entity = entity.clone();
+                                    Button::new("font-dir-clear")
+                                        .label("清除")
+                                        .small()
+                                        .ghost()
+                                        .on_click(move |_, window, cx| {
+                                            entity.update(cx, |app, cx| {
+                                                app.settings.font_dir.clear();
+                                                app.extra_fonts.clear();
+                                                app.refresh_mono_fonts(cx);
+                                                app.update_settings(window, cx);
+                                                app.notify_message(
+                                                    "已清除字体目录".to_string(),
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                }),
+                        ),
+                    ],
+                ));
+            }
+
+            SettingsPage::Editor => {
+                groups.push(settings_group(
+                    &theme,
+                    Some("显示"),
+                    vec![
+                        settings_row(
+                            &theme,
+                            "行号",
+                            Some("编辑器左侧的行号槽".into()),
+                            settings_switch("set-gutter", entity, s.show_line_numbers, |app, on| {
+                                app.settings.show_line_numbers = on
+                            }),
+                        ),
+                        settings_row(
+                            &theme,
+                            "自动换行",
+                            Some("长行折到可视宽度，不再横向滚动".into()),
+                            settings_switch("set-wrap", entity, s.wrap, |app, on| {
+                                app.settings.wrap = on
+                            }),
+                        ),
+                        settings_row(
+                            &theme,
+                            "空白字符",
+                            Some("把空格与制表符画成点，对齐一目了然".into()),
+                            settings_switch("set-whitespace", entity, s.show_whitespace, |app, on| {
+                                app.settings.show_whitespace = on
+                            }),
+                        ),
+                        settings_row(
+                            &theme,
+                            "打开文件时展开大纲",
+                            Some("右侧大纲默认展开".into()),
+                            settings_switch("set-outline", entity, s.outline_open, |app, on| {
+                                app.settings.outline_open = on
+                            }),
+                        ),
+                    ],
+                ));
+                groups.push(settings_group(
+                    &theme,
+                    Some("缩进"),
+                    vec![settings_row(
+                        &theme,
+                        "缩进宽度",
+                        Some("Tab 与自动缩进使用的空格数".into()),
+                        segmented(
+                            "tab-size",
+                            entity,
+                            &["2", "4", "8"],
+                            match s.tab_size {
+                                2 => 0,
+                                8 => 2,
+                                _ => 1,
+                            },
+                            |app, index| app.settings.tab_size = [2usize, 4, 8][index],
+                        ),
+                    )],
+                ));
+            }
+
+            SettingsPage::Preview => {
+                groups.push(settings_group(
+                    &theme,
+                    Some("默认状态"),
+                    vec![settings_row(
+                        &theme,
+                        "打开文件时显示预览",
+                        Some("Markdown 渲染 / 图片 / PDF".into()),
+                        settings_switch("set-preview", entity, s.preview_open, |app, on| {
+                            app.settings.preview_open = on
+                        }),
+                    )],
+                ));
+                let backdrop_index = ImageBackdrop::all()
+                    .iter()
+                    .position(|mode| *mode == s.image_backdrop)
+                    .unwrap_or(0);
+                groups.push(settings_group(
+                    &theme,
+                    Some("图片"),
+                    vec![settings_row(
+                        &theme,
+                        "透明区域",
+                        Some("看图时透明部分铺什么".into()),
+                        segmented(
+                            "image-backdrop",
+                            entity,
+                            &["跟随主题", "棋盘格", "深色画布"],
+                            backdrop_index,
+                            |app, index| app.settings.image_backdrop = ImageBackdrop::all()[index],
+                        ),
+                    )],
+                ));
+                let width_index = match s.preview_width.round() as i32 {
+                    0..=519 => 0,
+                    520..=639 => 1,
+                    640..=809 => 2,
+                    _ => 3,
+                };
+                groups.push(settings_group(
+                    &theme,
+                    Some("Markdown"),
+                    vec![settings_row(
+                        &theme,
+                        "预览栏宽度",
+                        Some("右侧 Markdown 栏的像素宽度".into()),
+                        segmented(
+                            "preview-width",
+                            entity,
+                            &["480", "560", "720", "900"],
+                            width_index,
+                            |app, index| app.settings.preview_width = [480.0, 560.0, 720.0, 900.0][index],
+                        ),
+                    )],
+                ));
+            }
+
+            SettingsPage::Files => {
+                let autosave_index = match s.autosave_seconds {
+                    0 => 0,
+                    1..=15 => 1,
+                    16..=45 => 2,
+                    _ => 3,
+                };
+                groups.push(settings_group(
+                    &theme,
+                    Some("保存"),
+                    vec![
+                        settings_row(
+                            &theme,
+                            "自动保存",
+                            Some("有未保存改动时，按间隔写回磁盘".into()),
+                            segmented(
+                                "autosave",
+                                entity,
+                                &["关闭", "10 秒", "30 秒", "60 秒"],
+                                autosave_index,
+                                |app, index| {
+                                    app.settings.autosave_seconds =
+                                        [0u32, 10, 30, 60][index]
+                                },
+                            ),
+                        ),
+                        settings_row(
+                            &theme,
+                            "提示外部修改",
+                            Some("文件被其它程序改动时在状态栏提醒".into()),
+                            settings_switch("set-reload", entity, s.auto_reload, |app, on| {
+                                app.settings.auto_reload = on
+                            }),
+                        ),
+                    ],
+                ));
+                groups.push(settings_group(
+                    &theme,
+                    Some("启动"),
+                    vec![settings_row(
+                        &theme,
+                        "恢复上次的文件",
+                        Some("下次启动时还原上次的标签与位置".into()),
+                        settings_switch("set-restore", entity, s.restore_session, |app, on| {
+                            app.settings.restore_session = on
+                        }),
+                    )],
+                ));
+
+                let shell_text = if self.shell_registered {
+                    "已注册「用 RustOpen 打开」".to_string()
+                } else {
+                    "尚未注册".to_string()
+                };
+                let (hotkey_label, capturing) = if self.capturing_hotkey {
+                    ("按下组合键…".to_string(), true)
+                } else if s.hotkey.is_empty() {
+                    ("未设置".to_string(), false)
+                } else {
+                    (s.hotkey.clone(), false)
+                };
+                groups.push(settings_group(
+                    &theme,
+                    Some("Windows 集成"),
+                    vec![
+                        settings_row(
+                            &theme,
+                            "右键菜单",
+                            Some(shell_text.into()),
+                            {
+                                let entity = entity.clone();
+                                Button::new("shell-reinstall")
+                                    .label("重新注册")
+                                    .small()
+                                    .on_click(move |_, _, cx| {
+                                        entity.update(cx, |app, cx| {
+                                            match crate::shellmenu::install() {
+                                                Ok(()) => {
+                                                    app.shell_registered = true;
+                                                    app.notify_message(
+                                                        "右键菜单已重新注册".to_string(),
+                                                        cx,
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    app.notify_message(
+                                                        format!("注册失败：{err}"),
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    })
+                            },
+                        ),
+                        settings_row(
+                            &theme,
+                            "全局热键",
+                            Some("在资源管理器里选中文件后按此键直接打开".into()),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child({
+                                    let entity = entity.clone();
+                                    Button::new("hotkey-capture")
+                                        .label(hotkey_label)
+                                        .small()
+                                        .when(capturing, |b| b.primary())
+                                        .on_click(move |_, _, cx| {
+                                            entity.update(cx, |app, cx| app.begin_hotkey_capture(cx));
+                                        })
+                                })
+                                .child({
+                                    let entity = entity.clone();
+                                    Button::new("hotkey-clear")
+                                        .label("清除")
+                                        .small()
+                                        .ghost()
+                                        .on_click(move |_, _, cx| {
+                                            entity.update(cx, |app, cx| {
+                                                app.capturing_hotkey = false;
+                                                app.settings.hotkey.clear();
+                                                app.register_hotkey("", cx);
+                                            });
+                                        })
+                                }),
+                        ),
+                    ],
+                ));
+            }
+
+            SettingsPage::Keys => {
+                let shortcuts: [(&'static str, &'static [&'static str]); 12] = [
+                    ("打开文件", &["Ctrl", "O"]),
+                    ("新建空白页", &["Ctrl", "N"]),
+                    ("保存", &["Ctrl", "S"]),
+                    ("另存为", &["Ctrl", "Shift", "S"]),
+                    ("关闭标签", &["Ctrl", "W"]),
+                    ("重新载入", &["Ctrl", "R"]),
+                    ("查找", &["Ctrl", "F"]),
+                    ("替换", &["Ctrl", "H"]),
+                    ("切换大纲", &["Ctrl", "B"]),
+                    ("切换预览", &["Ctrl", "P"]),
+                    ("格式化 JSON", &["Shift", "Alt", "F"]),
+                    ("打开设置", &["Ctrl", ","]),
+                ];
+                let rows = shortcuts
+                    .iter()
+                    .map(|(label, keys)| shortcut_row(&theme, label, keys))
+                    .collect::<Vec<_>>();
+                groups.push(settings_group(&theme, Some("全部快捷键"), rows));
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .children(groups)
+            .into_any_element()
+    }
