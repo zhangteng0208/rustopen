@@ -1,5 +1,5 @@
 param(
-  [string]$Out = "E:\RustNote\docs\_shot.png",
+  [string]$Out = "$PSScriptRoot\..\docs\_shot.png",
   [int]$ClickX = -1,
   [int]$ClickY = -1,
   [string]$Keys = "",
