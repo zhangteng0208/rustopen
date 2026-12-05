@@ -1,0 +1,37 @@
+name: 功能建议
+description: 想要的能力、语言支持、界面改动
+title: "[feat] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你遇到的场景
+      description: 说清楚在什么文件、什么操作下觉得不方便，比直接给方案更有用。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 你希望的解法
+      description: 菜单放哪、快捷键是什么、状态栏显示什么，能描述到这一层最好。
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及区域
+      multiple: true
+      options:
+        - 编辑器 / 高亮
+        - 编码与写盘
+        - Markdown 预览
+        - 图片预览
+        - PDF 预览
+        - 文件夹树 / 标签
+        - 设置面板
+        - 系统集成（右键菜单 / 热键）
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: 自查
+      options:
+        - label: 已知限制里没有这一条（README 末尾）

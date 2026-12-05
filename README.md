@@ -1,6 +1,27 @@
-# RustOpen
+<p align="center">
+  <img src="brand/png/rustopen-128.png" width="96" height="96" alt="RustOpen">
+</p>
 
-打开所有日常文件：代码、配置、JSON、Markdown、图片 —— 一个窗口看完。
+<h1 align="center">RustOpen</h1>
+
+<p align="center">
+  打开所有日常文件：代码、配置、JSON、Markdown、图片 —— 一个窗口看完。
+</p>
+
+<p align="center">
+  <a href="https://github.com/zhangteng0208/rustopen/releases/latest"><img src="https://img.shields.io/github/v/release/zhangteng0208/rustopen?color=D1441A&label=release" alt="release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/zhangteng0208/rustopen?color=D1441A" alt="license"></a>
+  <a href="https://github.com/zhangteng0208/rustopen/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/zhangteng0208/rustopen/ci.yml?branch=main&label=build" alt="build"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-1E1F22" alt="platform">
+  <img src="https://img.shields.io/badge/Rust-2021-1E1F22?logo=rust&logoColor=white" alt="rust">
+  <img src="https://img.shields.io/badge/GPUI%20Kit-0.12-1E1F22" alt="gpui-kit">
+</p>
+
+## 下载
+
+[**Releases →**](https://github.com/zhangteng0208/rustopen/releases/latest) 取 `rustopen-<版本>-windows-x64.zip`（约 13 MB，Windows 10 / 11 x64），解压双击 `rustopen.exe` 即用：免安装、不依赖运行库、不联网。
+
+想自己编也行，见 [构建与运行](#构建与运行)。
 
 用 Rust + [GPUI Kit](https://gpui-kit.com) 写的 Windows 桌面文本 / 代码阅读器。打开代码、配置、JSON、Markdown、图片，都能高亮、折叠、预览，并有一套即时生效的设置面板。
 

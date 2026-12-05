@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 下载最新版
+    url: https://github.com/zhangteng0208/rustopen/releases/latest
+    about: Windows 10/11 x64 免安装 zip
+  - name: 使用说明
+    url: https://github.com/zhangteng0208/rustopen#readme
+    about: 功能、快捷键、设置项与已知限制都在 README 里

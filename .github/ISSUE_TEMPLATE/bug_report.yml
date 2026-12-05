@@ -1,0 +1,54 @@
+name: Bug 报告
+description: 打开、显示、保存或系统集成出问题
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        先确认一下：Windows 版本、RustOpen 版本（菜单「视图 → 关于」或 exe 属性），
+        以及 `%APPDATA%\RustOpen\logs` 里对应的日志片段。二进制文件不要直接贴上来，贴文本。
+  - type: input
+    id: version
+    attributes:
+      label: RustOpen 版本
+      placeholder: 0.2.0（或 Releases 里的 zip 文件名）
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows 版本
+      placeholder: Windows 11 23H2 22631.4460
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 复现步骤
+      description: 从启动到出问题的每一步，能附文件就说明文件类型和大小（不用上传文件本身）。
+      placeholder: |
+        1. 双击 rustopen.exe
+        2. 打开 samples\demo.rs
+        3. Ctrl+H 替换全部 → 崩溃
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果 / 实际结果
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志（可选）
+      description: "%APPDATA%\\RustOpen\\logs 里最后几十行"
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 自查
+      options:
+        - label: 已经用最新 Release 复现过
+        - label: 文件不超过 32 MB（超过会被拒绝打开）
