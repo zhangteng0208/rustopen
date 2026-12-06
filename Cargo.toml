@@ -1,6 +1,6 @@
 [package]
 name = "rustopen"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "RustOpen - open any everyday text, code, config or Markdown file in one fast native Windows window"
 license = "MIT"

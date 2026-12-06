@@ -251,7 +251,7 @@ cargo build --release
 cargo test
 ```
 
-104 个单元测试，覆盖：编码往返（UTF-8 / BOM / UTF-16 / GBK）、按指定编码重解码、换行符还原、原子写入与回滚、二进制嗅探与图片尺寸、查找替换（含重叠匹配）、JSON / JSONC 重排版、大纲抽取与行列换算、会话与最近文件、单实例锁与转发队列、Markdown 相对路径改写、设置序列化容错与字体保留、四套配色 JSON 的可解析性、版本号比较、更新源解析（自家清单与 GitHub Releases 两种载荷）、URL 拆分、SHA-256 已知向量、带 BOM 的清单解码。
+107 个单元测试，覆盖：编码往返（UTF-8 / BOM / UTF-16 / GBK）、按指定编码重解码、换行符还原、原子写入与回滚、二进制嗅探与图片尺寸、查找替换（含重叠匹配）、JSON / JSONC 重排版、大纲抽取与行列换算、会话与最近文件、单实例锁与转发队列、Markdown 相对路径改写、设置序列化容错与字体保留、四套配色 JSON 的可解析性、版本号比较、更新源解析（自家清单、GitHub Releases 两种载荷、asset digest 与 `.sha256` 旁注）、URL 拆分、SHA-256 已知向量、带 BOM 的清单解码。
 
 ## 已知限制
 
@@ -270,7 +270,7 @@ cargo test
 
 ## 参与
 
-Issue 和 PR 都欢迎。想改之前先跑 `cargo test`（104 个用例应全绿），界面改动请附一张截图。提问题时附上 Windows 版本、RustOpen 版本和 `%APPDATA%\RustOpen\logs` 里的日志片段。
+Issue 和 PR 都欢迎。想改之前先跑 `cargo test`（107 个用例应全绿），界面改动请附一张截图。提问题时附上 Windows 版本、RustOpen 版本和 `%APPDATA%\RustOpen\logs` 里的日志片段。
 
 ## 许可
 

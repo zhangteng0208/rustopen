@@ -144,6 +144,10 @@ struct RawAsset {
     browser_download_url: String,
     #[serde(default)]
     size: u64,
+    /// GitHub 从 2025 年起给每个 asset 附带的摘要，形如 `sha256:abcd…`。
+    /// 有这个字段就不用再去找 `.sha256` 旁注文件了 —— 一次请求拿到全部信息。
+    #[serde(default)]
+    digest: String,
 }
 
 /// 归一化后的一个可用版本。
@@ -188,6 +192,16 @@ impl Release {
             if let Some(asset) = preferred.or(fallback) {
                 url = asset.browser_download_url.clone();
                 size = asset.size;
+                // 新版 GitHub API 直接给摘要，优先用它：省一次请求，
+                // 也不用指望发布者记得传 `.sha256` 旁注文件。
+                if sha256.is_empty() {
+                    if let Some(hash) = asset.digest.strip_prefix("sha256:") {
+                        let hash = hash.trim().to_ascii_lowercase();
+                        if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                            sha256 = hash;
+                        }
+                    }
+                }
             }
             if sha256.is_empty() {
                 if let Some(side) = raw
@@ -1137,6 +1151,53 @@ mod tests {
                 .unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn manifest_reads_the_asset_digest_when_present() {
+        // 现在 GitHub 的每个 asset 都带 digest: "sha256:<hex>"。
+        // 有它就不该再去指望 .sha256 旁注文件（发布者常常不传）。
+        let raw: RawManifest = serde_json::from_str(
+            r#"{ "tag_name": "v0.5.0", "assets": [
+                 { "name": "rustopen.exe", "browser_download_url": "https://example.com/a.exe",
+                   "size": 7,
+                   "digest": "sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD" }
+               ] }"#,
+        )
+        .unwrap();
+        let release = Release::from_raw(raw).unwrap();
+        assert_eq!(
+            release.sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn manifest_falls_back_to_sidecar_when_digest_is_missing() {
+        let raw: RawManifest = serde_json::from_str(
+            r#"{ "tag_name": "v0.5.0", "assets": [
+                 { "name": "rustopen.exe.sha256", "browser_download_url": "https://example.com/a.sha256" },
+                 { "name": "rustopen.exe", "browser_download_url": "https://example.com/a.exe", "size": 7 }
+               ] }"#,
+        )
+        .unwrap();
+        let release = Release::from_raw(raw).unwrap();
+        assert!(release.sha256.starts_with("sidecar:"));
+    }
+
+    #[test]
+    fn manifest_ignores_a_malformed_digest() {
+        // digest 写坏了要退回到"没有哈希"，让下载流程自己去找旁注文件，
+        // 而不是把一个不合法的串当成期望值 —— 那样必然校验失败。
+        let raw: RawManifest = serde_json::from_str(
+            r#"{ "tag_name": "v0.5.0", "assets": [
+                 { "name": "rustopen.exe", "browser_download_url": "https://example.com/a.exe",
+                   "size": 7, "digest": "sha256:not-a-hash" }
+               ] }"#,
+        )
+        .unwrap();
+        let release = Release::from_raw(raw).unwrap();
+        assert_eq!(release.sha256, "");
     }
 
     #[test]
