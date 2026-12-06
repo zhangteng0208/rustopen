@@ -150,6 +150,70 @@ pub fn decode(bytes: &[u8]) -> DecodedText {
     }
 }
 
+/// 按用户指定的编码强制解码。
+///
+/// 自动探测靠 BOM + 「先试 UTF-8 再试 GBK」，遇到没有 BOM 的 UTF-16 或者
+/// 混编文件会猜错。这条路径让用户从状态栏自己指定一次，规则只有一条：
+/// **指定了就按它解，解不干净就返回只读结果**，绝不悄悄换成别的编码。
+pub fn decode_as(bytes: &[u8], encoding: Encoding) -> DecodedText {
+    match encoding {
+        Encoding::Utf8Bom => {
+            let rest = bytes.strip_prefix(&BOM_UTF8).unwrap_or(bytes);
+            strict_utf8(rest, Encoding::Utf8Bom).unwrap_or_else(|| lossy_utf8(rest, Encoding::Utf8Bom))
+        }
+        Encoding::Utf16Le => {
+            let rest = bytes.strip_prefix(&BOM_UTF16LE).unwrap_or(bytes);
+            decode_utf16(rest, Encoding::Utf16Le, true)
+        }
+        Encoding::Utf16Be => {
+            let rest = bytes.strip_prefix(&BOM_UTF16BE).unwrap_or(bytes);
+            decode_utf16(rest, Encoding::Utf16Be, false)
+        }
+        Encoding::Gbk => match gbk_to_string(bytes) {
+            Some(text) => {
+                let eol = Eol::detect(&text);
+                DecodedText {
+                    text: text.replace("\r\n", "\n").replace('\r', "\n"),
+                    encoding: Encoding::Gbk,
+                    eol,
+                    lossy: false,
+                }
+            }
+            None => lossy_utf8(bytes, Encoding::Gbk),
+        },
+        Encoding::Utf8 => match bytes.strip_prefix(&BOM_UTF8) {
+            // 用户选了「UTF-8」而文件带 BOM：BOM 是这份文件编码的一部分，
+            // 记成 Utf8Bom，保存时才会原样写回去（否则就是一次静默降级）。
+            Some(rest) => strict_utf8(rest, Encoding::Utf8Bom)
+                .unwrap_or_else(|| lossy_utf8(rest, Encoding::Utf8Bom)),
+            None => strict_utf8(bytes, Encoding::Utf8)
+                .unwrap_or_else(|| lossy_utf8(bytes, Encoding::Utf8)),
+        },
+    }
+}
+
+fn strict_utf8(bytes: &[u8], encoding: Encoding) -> Option<DecodedText> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let eol = Eol::detect(text);
+    Some(DecodedText {
+        text: text.replace("\r\n", "\n").replace('\r', "\n"),
+        encoding,
+        eol,
+        lossy: false,
+    })
+}
+
+fn lossy_utf8(bytes: &[u8], encoding: Encoding) -> DecodedText {
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    let eol = Eol::detect(&text);
+    DecodedText {
+        text: text.replace("\r\n", "\n").replace('\r', "\n"),
+        encoding,
+        eol,
+        lossy: true,
+    }
+}
+
 fn decode_utf16(bytes: &[u8], encoding: Encoding, little_endian: bool) -> DecodedText {
     let odd = bytes.len() % 2 != 0;
     let mut units: Vec<u16> = Vec::with_capacity(bytes.len() / 2);
@@ -488,6 +552,51 @@ mod tests {
     fn human_size_uses_binary_units() {
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(2048), "2.0 KB");
+    }
+
+    /// 用户从状态栏指定编码重开：指定了就按它解，不再走自动探测。
+    #[test]
+    fn decode_as_honours_the_requested_encoding() {
+        // 同一份字节：自动探测当 UTF-8/GBK 都解不出干净文本，指定 GBK 才行。
+        let bytes = [0xD6, 0xD0, 0xCE, 0xC4, 0xB2, 0xE2, 0xCA, 0xD4];
+        let d = decode_as(&bytes, Encoding::Gbk);
+        assert_eq!(d.encoding, Encoding::Gbk);
+        assert_eq!(d.text, "中文测试");
+        assert!(!d.lossy);
+
+        // 没有 BOM 的 UTF-16LE：自动探测会误判成二进制，指定后能读对。
+        let utf16: Vec<u8> = "ab".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let d = decode_as(&utf16, Encoding::Utf16Le);
+        assert_eq!(d.text, "ab");
+        assert!(!d.lossy);
+
+        // 指定 UTF-8 但内容不是合法 UTF-8：给只读结果，不悄悄换成 GBK。
+        let d = decode_as(&bytes, Encoding::Utf8);
+        assert!(d.lossy);
+        assert!(d.read_only());
+        assert_eq!(d.encoding, Encoding::Utf8);
+    }
+
+    /// 带 BOM 的文件按不带 BOM 的编码打开时，BOM 会被当成正文留在开头。
+    #[test]
+    fn decode_as_strips_a_bom_that_matches_the_choice() {
+        let bom_utf8 = b"\xEF\xBB\xBFhi";
+        assert_eq!(decode_as(bom_utf8, Encoding::Utf8Bom).text, "hi");
+        assert_eq!(decode_as(bom_utf8, Encoding::Utf8Bom).encoding, Encoding::Utf8Bom);
+        // 选「UTF-8」而文件有 BOM：仍按 UTF-8 BOM 记录，保存时才不会掉 BOM。
+        let d = decode_as(bom_utf8, Encoding::Utf8);
+        assert_eq!(d.text, "hi");
+        assert_eq!(d.encoding, Encoding::Utf8Bom);
+        let bom_le: Vec<u8> = [
+            &[0xFFu8, 0xFE][..],
+            &"hi".encode_utf16().flat_map(|u| u.to_le_bytes()).collect::<Vec<u8>>(),
+        ]
+        .concat();
+        assert_eq!(decode_as(&bom_le, Encoding::Utf16Le).text, "hi");
+        // 明确选 GBK 时不剥 BOM：这三字节在 GBK 里是合法汉字（或半汉字），
+        // 剥掉就是丢数据，宁可让用户看到偏移的头三个字节。
+        let gbk = decode_as(b"\xEF\xBB\xBFhi", Encoding::Gbk);
+        assert_ne!(gbk.text, "hi");
     }
 }
 

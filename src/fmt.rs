@@ -19,7 +19,6 @@ pub fn format_json(text: &str, indent_width: usize) -> Result<String, String> {
     let mut chars = text.chars().peekable();
     let mut has_comment = false;
     let mut in_string = false;
-    let mut skip_newline = false;
 
     while let Some(c) = chars.next() {
         if in_string {
@@ -43,6 +42,9 @@ pub fn format_json(text: &str, indent_width: usize) -> Result<String, String> {
             }
             '/' if matches!(chars.peek(), Some('/')) => {
                 has_comment = true;
+                // 行注释独占一行：先确保已经在新行的缩进位置上，
+                // 否则 `1 // note` 会被拼成 `1// note`。
+                new_line(&mut out, depth, &unit);
                 out.push('/');
                 if let Some(second) = chars.next() {
                     out.push(second);
@@ -54,10 +56,9 @@ pub fn format_json(text: &str, indent_width: usize) -> Result<String, String> {
                     out.push(next);
                     chars.next();
                 }
-                trim_end_spaces(&mut out);
-                out.push('\n');
-                push_indent(&mut out, depth, &unit);
-                skip_newline = true;
+                // 注释之后也换行：无论后面跟的是 `,`、`}` 还是下一个键，
+                // 都不该粘在注释尾巴上。
+                new_line(&mut out, depth, &unit);
             }
             '/' if matches!(chars.peek(), Some('*')) => {
                 has_comment = true;
@@ -101,12 +102,10 @@ pub fn format_json(text: &str, indent_width: usize) -> Result<String, String> {
             ',' => {
                 trim_end_spaces(&mut out);
                 out.push(',');
-                if skip_newline {
-                    skip_newline = false;
-                } else {
-                    out.push('\n');
-                    push_indent(&mut out, depth, &unit);
-                }
+                // 逗号永远开启新的一行。旧实现在行注释后跳过这次换行，
+                // 会把下一个键粘到同一行（`"b": 2,"c": 3`）。
+                out.push('\n');
+                push_indent(&mut out, depth, &unit);
             }
             ':' => {
                 trim_end_spaces(&mut out);
@@ -147,6 +146,20 @@ fn push_indent(out: &mut String, depth: usize, unit: &str) {
 fn trim_end_spaces(out: &mut String) {
     while out.ends_with(' ') || out.ends_with('\t') {
         out.pop();
+    }
+}
+
+/// 保证接下来的内容落在新行的缩进位置上。
+///
+/// 已经是行首（刚刚由 `,` 或 `{` 换过行）就不再补空行，避免格式化结果里
+/// 出现连续空行。
+fn new_line(out: &mut String, depth: usize, unit: &str) {
+    trim_end_spaces(out);
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    for _ in 0..depth {
+        out.push_str(unit);
     }
 }
 
@@ -194,6 +207,30 @@ mod tests {
         assert!(formatted.contains("/* 行内 */"));
         assert!(formatted.contains("\"a\": 1"));
         assert!(formatted.contains("\"b\": 2"));
+    }
+
+    /// 回归：行注释后紧跟逗号时，旧实现跳过换行，把下一个键粘到同一行，
+    /// 产出 `"b": 2,"c": 3` 这种半格式化结果。
+    #[test]
+    fn line_comment_before_comma_still_breaks_the_next_key() {
+        let source = "{\n  \"a\": 1, // note\n  \"b\": 2,\n  \"c\": 3\n}";
+        let formatted = format_json(source, 2).unwrap();
+        assert_eq!(
+            formatted,
+            "{\n  \"a\": 1,\n  // note\n  \"b\": 2,\n  \"c\": 3\n}"
+        );
+        assert!(!formatted.contains("2,\"c\""));
+        // 再格式化一次必须稳定。
+        assert_eq!(format_json(&formatted, 2).unwrap(), formatted);
+    }
+
+    /// 行注释出现在最后一个键之后（无逗号）也不能多打空行。
+    #[test]
+    fn trailing_line_comment_does_not_add_a_blank_line() {
+        let source = "{\n  \"a\": 1 // end\n}";
+        let formatted = format_json(source, 2).unwrap();
+        assert!(!formatted.contains("\n\n"), "不该出现空行：{formatted:?}");
+        assert_eq!(formatted, "{\n  \"a\": 1\n  // end\n}");
     }
 
     #[test]

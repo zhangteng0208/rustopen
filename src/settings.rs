@@ -149,6 +149,12 @@ pub struct Settings {
     /// 额外字体目录：启动时把目录里的 .ttf/.otf 交给 GPUI 字体库，
     /// 用于那些没有装进系统的字体（例如 Maple Mono NF CN）。
     pub font_dir: String,
+    /// 更新清单地址。空串表示用内置的 GitHub Releases 地址。
+    pub update_source: String,
+    /// 启动时静默检查一次更新（只在设置里打开后才发请求）。
+    pub update_on_start: bool,
+    /// 上次检查到的新版本号，用来避免每次启动都提醒同一个版本。
+    pub update_skipped: String,
 }
 
 impl Default for Settings {
@@ -174,6 +180,9 @@ impl Default for Settings {
             last_dir: String::new(),
             hotkey: String::new(),
             font_dir: String::new(),
+            update_source: String::new(),
+            update_on_start: false,
+            update_skipped: String::new(),
         }
     }
 }
@@ -341,6 +350,19 @@ impl Settings {
             self.ui_font = Settings::default().ui_font;
         }
         self.hotkey = crate::hotkey::normalize(&self.hotkey);
+        // 更新源是用户手填的，只接受 http/https；写错时回落内置地址，
+        // 而不是让 WinHTTP 报一个看不懂的错误。
+        let source = self.update_source.trim().to_string();
+        self.update_source = if source.is_empty()
+            || source.starts_with("https://")
+            || source.starts_with("http://")
+        {
+            source
+        } else {
+            crate::logging::warn(&format!("更新源必须是 http(s) 地址，忽略：{source}"));
+            String::new()
+        };
+        self.update_skipped = self.update_skipped.trim().to_string();
     }
 
     /// Monospace families installed on this machine, always including the
