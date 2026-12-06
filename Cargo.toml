@@ -43,6 +43,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_Graphics_Dwm",
+    # 自动更新的 HTTP 传输（winhttp.dll，系统自带，不额外打包任何 TLS 库）
+    "Win32_Networking_WinHttp",
 ] }
 raw-window-handle = "0.6"
 # Windows 自带的 PDF 渲染器（Windows.Data.Pdf），用于 PDF 预览。

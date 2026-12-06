@@ -6,6 +6,7 @@
 //! 以及可调的字体 / 配色 / 主题设置。
 
 mod codetheme;
+mod console;
 mod folder;
 mod fonts;
 mod fmt;
@@ -23,6 +24,7 @@ mod settings;
 mod shellmenu;
 mod single_instance;
 mod ui;
+mod update;
 
 use std::path::PathBuf;
 
@@ -30,8 +32,18 @@ use gpui_kit::*;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn help_text() -> String {
-    format!(
+/// 更新源优先级：`--update-source` 命令行 > 设置里的 `update_source` > 内置地址。
+/// 设置文件读不出来时用默认值，不影响 CLI。
+fn update_source() -> String {
+    if let Ok(url) = std::env::var("RUSTOPEN_UPDATE_SOURCE") {
+        if !url.trim().is_empty() {
+            return url;
+        }
+    }
+    settings::Settings::load().update_source
+}
+
+fn help_text() -> String {    format!(
         "RustOpen {VERSION}\n\
          \n\
          用法：rustopen [选项] [文件...]\n\
@@ -42,6 +54,9 @@ fn help_text() -> String {
          \x20 --write-reg [路径]    导出可合并的 .reg 文本（默认到临时目录）\n\
          \x20 --doctor              打印注册状态与诊断信息\n\
          \x20 --associate <扩展名>  只把某个扩展名关联到 RustOpen\n\
+         \x20 --check-update        检查是否有新版本（不下载）\n\
+         \x20 --update              检查并安装更新，成功后可重启生效\n\
+         \x20 --update-source <URL> 临时指定更新清单地址（覆盖设置里的）\n\
          \x20 --settings            启动后直接打开设置面板\n\
          \x20 --help                显示本帮助\n\
          \x20 --version             显示版本\n\
@@ -53,6 +68,15 @@ fn help_text() -> String {
 /// 命令行入口。返回 `true` 表示已经处理完，不再创建窗口。
 fn handle_cli(args: &[String]) -> bool {
     let mut show_help = false;
+
+    // `--update-source URL` 可以和 `--check-update` / `--update` 同时出现，
+    // 所以先扫一遍把它择出来，后面的分支只看它有没有值。
+    if let Some(at) = args.iter().position(|a| a == "--update-source") {
+        if let Some(url) = args.get(at + 1).filter(|next| !next.starts_with("--")) {
+            std::env::set_var("RUSTOPEN_UPDATE_SOURCE", url);
+        }
+    }
+
     for (index, arg) in args.iter().enumerate() {
         match arg.as_str() {
             "--register-shell" | "--install-shell" => {
@@ -61,7 +85,7 @@ fn handle_cli(args: &[String]) -> bool {
                     Err(err) => format!("注册失败：{err}"),
                 };
                 logging::info(&report);
-                shellmenu::message_box(&report);
+                console::report(&report);
                 return true;
             }
             "--unregister-shell" | "--uninstall-shell" => {
@@ -70,7 +94,7 @@ fn handle_cli(args: &[String]) -> bool {
                     Err(err) => format!("移除失败：{err}"),
                 };
                 logging::info(&report);
-                shellmenu::message_box(&report);
+                console::report(&report);
                 return true;
             }
             "--write-reg" => {
@@ -84,7 +108,7 @@ fn handle_cli(args: &[String]) -> bool {
                     Err(err) => format!("导出失败：{err}"),
                 };
                 logging::info(&report);
-                shellmenu::message_box(&report);
+                console::report(&report);
                 return true;
             }
             "--associate" => {
@@ -94,7 +118,7 @@ fn handle_cli(args: &[String]) -> bool {
                     Err(err) => format!("关联失败：{err}"),
                 };
                 logging::info(&report);
-                shellmenu::message_box(&report);
+                console::report(&report);
                 return true;
             }
             "--dump-selection" => {
@@ -109,19 +133,70 @@ fn handle_cli(args: &[String]) -> bool {
                     for path in &paths {
                         report.push_str(&format!("\n{}", path.display()));
                     }
-                    println!("{report}");
+                    console::report(&report);
                     logging::info(&report);
                 }
+                return true;
+            }
+            "--check-update" => {
+                let source = update_source();
+                let report = match update::check(&source) {
+                    Ok(release) => {
+                        let mut text = format!(
+                            "RustOpen {}\n当前版本：{}\n最新版本：{}",
+                            update::current_version(),
+                            update::current_version(),
+                            release.version
+                        );
+                        if release.is_newer_than_current() {
+                            text.push_str("\n结论：有新版本，可用 --update 安装");
+                        } else {
+                            text.push_str("\n结论：已是最新");
+                        }
+                        if !release.notes.is_empty() {
+                            text.push_str(&format!("\n\n更新说明：\n{}", release.notes));
+                        }
+                        if !release.page.is_empty() {
+                            text.push_str(&format!("\n\n详情：{}", release.page));
+                        }
+                        text
+                    }
+                    Err(err) => format!("检查更新失败：{err}"),
+                };
+                logging::info(&report);
+                console::report(&report);
+                return true;
+            }
+            "--update" => {
+                let source = update_source();
+                let report = match update::check_and_stage(&source, &mut |event| {
+                    if let update::Progress::Status(text) = event {
+                        // CLI 下把过程打出来，用户才知道卡在哪一步。
+                        console::write(&format!("… {text}"));
+                    }
+                }) {
+                    Ok(staged) => match update::apply(&staged.path) {
+                        Ok(backup) => format!(
+                            "已更新到 {}。\n旧版本备份：{}\n重启 RustOpen 后生效。",
+                            staged.version,
+                            backup.display()
+                        ),
+                        Err(err) => format!("下载完成但替换失败：{err}"),
+                    },
+                    Err(err) => format!("更新失败：{err}"),
+                };
+                logging::info(&report);
+                console::report(&report);
                 return true;
             }
             "--doctor" => {
                 let report = shellmenu::doctor_report();
                 logging::info(&report);
-                shellmenu::message_box(&report);
+                console::report(&report);
                 return true;
             }
             "--version" | "-V" => {
-                shellmenu::message_box(&format!("RustOpen {VERSION}"));
+                console::report(&format!("RustOpen {VERSION}"));
                 return true;
             }
             "--help" | "-h" => show_help = true,
@@ -129,7 +204,7 @@ fn handle_cli(args: &[String]) -> bool {
         }
     }
     if show_help {
-        shellmenu::message_box(&help_text());
+        console::report(&help_text());
         return true;
     }
     false
@@ -185,6 +260,11 @@ fn main() {
     if let Some(note) = shellmenu::heal_if_stale() {
         logging::info(&note);
     }
+
+    // 上次更新留下的 rustopen.old.exe 现在没被占用，可以清掉；
+    // 暂存区里也只留最新的一个包，免得每版都攒一份 60MB。
+    update::cleanup_leftovers();
+    update::prune_staged();
 
     // 图标来自 gpui-kit-assets 的 Lucide 目录，必须显式挂上资源源，否则 Icon 画不出字形。
     gpui_kit::application()

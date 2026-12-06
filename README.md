@@ -52,6 +52,7 @@
 | 自动保存 | 可配置间隔（默认关闭），只写已命名且有改动的文件 |
 | 全局热键 | 设置里录制一个组合键（如 `Ctrl+Alt+R`），在文件管理器里选中文件后按下，直接用 RustOpen 打开；资源管理器优先走 `ShellWindows`，失败时回退 UI Automation；Arke 等第三方管理器靠地址栏面包屑 + 列表选中项识别 |
 | 设置面板 | 界面主题、代码字体、字号、行号、自动换行、空白符、Tab 宽度、代码配色、并排预览、大纲、图片背景、预览宽度、自动保存、会话恢复、全局热键，改完即时生效 |
+| 自动更新 | 设置 → 「更新」页手动检查并下载新版：直连 GitHub Releases（也可填自己的更新源），下载完校验 SHA-256 再落盘，替换前先把旧版存成 `rustopen.old.exe`，装失败可改回来。启动路径不发任何请求，默认关闭「启动时检查」，不破坏「不联网也能用」 |
 
 ### 界面
 
@@ -80,6 +81,12 @@
 ![设置（浅色）](docs/settings-light.png)
 
 ![设置（深色）](docs/settings-dark.png)
+
+### 更新
+
+设置 → 「更新」页：检查更新、下载、校验、重启安装一条龙，默认不联网。
+
+![更新](docs/ui-update.png)
 
 ### 深色界面
 
@@ -118,6 +125,9 @@ rustopen --associate .md     # 只关联一个扩展名
 rustopen --doctor            # 打印注册状态与诊断
 rustopen --dump-selection    # 打印资源管理器当前选中项（排查热键用）
 rustopen --settings          # 启动后直接打开设置面板
+rustopen --check-update      # 检查是否有新版本（只查不下）
+rustopen --update            # 检查并安装新版本，成功后自动重启
+rustopen --update-source URL # 临时指定更新源（也可在设置里改）
 rustopen --version / --help
 ```
 
@@ -147,7 +157,10 @@ rustopen --version / --help
   "restore_session": true,
   "auto_reload": true,
   "hotkey": "ctrl+alt+r",
-  "font_dir": ""
+  "font_dir": "",
+  "update_source": "",
+  "update_on_start": false,
+  "update_skipped": ""
 }
 ```
 
@@ -158,6 +171,26 @@ rustopen --version / --help
 - `image_backdrop`：`plain`（跟随主题）/ `checker` / `dark`
 - `autosave_seconds`：0 关闭，最大 600
 - `hotkey`：全局热键，写法如 `ctrl+alt+r`（必须含 ctrl / alt / win 之一），留空表示关闭；在设置面板里点「全局热键」按钮直接按键录制
+- `update_source`：更新源的 URL，留空用内置的 GitHub Releases 地址；也可以指向自己的 `manifest.json`，字段见下
+- `update_on_start`：启动时自动检查更新，默认 `false`（保持「不联网也能用」）
+- `update_skipped`：你选择跳过的版本号，不再提示
+
+### 更新源格式
+
+内置地址返回 GitHub Releases API 的标准响应；自定义源只要给出这几项即可：
+
+```json
+{
+  "version": "0.3.0",
+  "url": "https://example.com/rustopen.exe",
+  "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "size": 60422656,
+  "notes": "修了什么",
+  "page": "https://example.com/releases/0.3.0"
+}
+```
+
+`sha256` 也可以写成 `sidecar:<url>`，指向一个只放哈希的文本文件（GitHub Release 的 `*.exe.sha256` 就是这种）。版本号按语义比较，正式版高于同号预发布版；任何解析不出的版本号一律不触发安装。
 
 配置文件坏了也不会启动失败：字段缺失走默认值，数值越界会被 `sanitize()` 夹紧，未知枚举回落到默认项，解析失败的原文件会备份成 `settings.json.bak`。
 
@@ -175,6 +208,8 @@ src/
   outline.rs         大纲抽取与行列换算
   session.rs         会话与最近文件
   single_instance.rs 单实例锁与文件转发队列
+  update.rs          版本比较、更新源解析、WinHTTP 下载、SHA-256 校验、替换与回滚
+  console.rs         CLI 输出（附到父控制台，避免 GUI 子系统丢 stdout）
   mdpaths.rs         Markdown 相对图片路径改写
   paths.rs / logging.rs  数据目录与文件日志（含 panic 记录）
 legacy/
@@ -216,25 +251,26 @@ cargo build --release
 cargo test
 ```
 
-85 个单元测试，覆盖：编码往返（UTF-8 / BOM / UTF-16 / GBK）、换行符还原、原子写入与回滚、二进制嗅探与图片尺寸、查找替换、大纲抽取与行列换算、会话与最近文件、单实例锁与转发队列、Markdown 相对路径改写、设置序列化容错与字体保留、四套配色 JSON 的可解析性。
+104 个单元测试，覆盖：编码往返（UTF-8 / BOM / UTF-16 / GBK）、按指定编码重解码、换行符还原、原子写入与回滚、二进制嗅探与图片尺寸、查找替换（含重叠匹配）、JSON / JSONC 重排版、大纲抽取与行列换算、会话与最近文件、单实例锁与转发队列、Markdown 相对路径改写、设置序列化容错与字体保留、四套配色 JSON 的可解析性、版本号比较、更新源解析（自家清单与 GitHub Releases 两种载荷）、URL 拆分、SHA-256 已知向量、带 BOM 的清单解码。
 
 ## 已知限制
 
 - 未接 LSP / 补全 / 诊断（引擎具备，界面未渲染）
 - 二进制文件按只读文本打开，没有十六进制视图
 - 超过 32 MB 的文本直接拒绝打开，避免一次性解析卡死
-- 查找只做跳转与选中，不在编辑区画高亮块
+- 查找做跳转与高亮块（当前命中更重、其余更淡），但只在可见区内绘制
 - 查找框是 1 行 `Editor`（自带输入法支持），粘贴多行时只按单行匹配
 - Windows 10/11 的「默认应用」由 `UserChoice` 哈希保护，程序不能静默改；右键菜单与「打开方式」列表已注册，双击默认打开仍需在系统设置里选一次 RustOpen
 - PDF 仅渲染前 60 页，超过部分不显示（避免一次性占用大量磁盘）
 - 目录树只看 6 层、最多 4000 项，超出会截断提示
 - 图片 / PDF 用滚轮滚动，尚未做按住拖拽平移
 - 全局热键依赖前台窗口的可访问性信息：资源管理器读窗口标题 / 地址栏，Arke 等第三方管理器读地址栏面包屑与列表选中项；窗口必须在前台，且文件管理器需暴露 UI Automation 树
+- 自动更新不验签（只校验 SHA-256），因此更新源必须是 HTTPS；装在 `Program Files` 下时替换 exe 需要管理员权限，失败会明确报错
 - 只在 Windows 上验证过（GPUI 本身跨平台）
 
 ## 参与
 
-Issue 和 PR 都欢迎。想改之前先跑 `cargo test`（85 个用例应全绿），界面改动请附一张截图。提问题时附上 Windows 版本、RustOpen 版本和 `%APPDATA%\RustOpen\logs` 里的日志片段。
+Issue 和 PR 都欢迎。想改之前先跑 `cargo test`（104 个用例应全绿），界面改动请附一张截图。提问题时附上 Windows 版本、RustOpen 版本和 `%APPDATA%\RustOpen\logs` 里的日志片段。
 
 ## 许可
 

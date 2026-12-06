@@ -19,6 +19,8 @@ pub struct SearchState {
     pub matches: Vec<Range<usize>>,
     pub current: usize,
     pub status: String,
+    /// 匹配数被 `MAX_MATCHES` 截断时为 true，状态栏据此提示「还有更多」。
+    pub truncated: bool,
 }
 
 impl SearchState {
@@ -27,6 +29,7 @@ impl SearchState {
         self.matches.clear();
         self.current = 0;
         self.status.clear();
+        self.truncated = false;
     }
 
     pub fn set_query(&mut self, query: String, hay: &str) {
@@ -37,6 +40,7 @@ impl SearchState {
     /// 重新计算匹配。查询为空时清空状态，不报错。
     pub fn refresh(&mut self, hay: &str) {
         self.matches = find_all(hay, &self.query, self.case_sensitive, self.whole_word);
+        self.truncated = self.matches.len() >= MAX_MATCHES;
         if self.matches.is_empty() {
             self.current = 0;
             self.status = if self.query.is_empty() {
@@ -46,7 +50,16 @@ impl SearchState {
             };
         } else {
             self.current = self.current.min(self.matches.len() - 1);
-            self.status = format!("{} / {}", self.current + 1, self.matches.len());
+            self.status = self.status_text();
+        }
+    }
+
+    fn status_text(&self) -> String {
+        let base = format!("{} / {}", self.current + 1, self.matches.len());
+        if self.truncated {
+            format!("{base}+")
+        } else {
+            base
         }
     }
 
@@ -65,7 +78,7 @@ impl SearchState {
         } else {
             (self.current + len - 1) % len
         };
-        self.status = format!("{} / {}", self.current + 1, len);
+        self.status = self.status_text();
         self.current_range()
     }
 
@@ -85,13 +98,19 @@ impl SearchState {
         if self.matches.is_empty() {
             return None;
         }
-        let count = self.matches.len();
         let mut out = String::with_capacity(hay.len());
         let mut cursor = 0;
+        let mut count = 0;
         for range in &self.matches {
+            // `find_all` 已保证区间不重叠；这里再挡一次，避免任何来源的
+            // 逆序区间让 `hay[cursor..range.start]` 直接 panic。
+            if range.start < cursor || range.end > hay.len() {
+                continue;
+            }
             out.push_str(&hay[cursor..range.start]);
             out.push_str(&self.replacement);
             cursor = range.end;
+            count += 1;
         }
         out.push_str(&hay[cursor..]);
         self.refresh(&out);
@@ -103,6 +122,10 @@ impl SearchState {
 ///
 /// 大小写不敏感仅对 ASCII 生效——与编辑器自身的搜索行为一致，也避免
 /// `to_lowercase()` 改变字节长度导致区间错位。
+///
+/// 返回的区间**互不重叠**：命中一次后从该次匹配的末尾继续扫描，
+/// 因此 `"aaa"` 搜 `"aa"` 只得到 `0..2` 一个结果（旧实现会给出
+/// `0..2` 与 `1..3`，随后 `replace_all` 拼接待会 panic）。
 pub fn find_all(
     hay: &str,
     needle: &str,
@@ -113,9 +136,13 @@ pub fn find_all(
     if needle.is_empty() || hay.is_empty() || needle.len() > hay.len() {
         return out;
     }
+    let mut resume_at = 0;
     for (offset, _) in hay.char_indices() {
         if out.len() >= MAX_MATCHES {
             break;
+        }
+        if offset < resume_at {
+            continue;
         }
         let end = offset + needle.len();
         if end > hay.len() || !hay.is_char_boundary(end) {
@@ -134,6 +161,7 @@ pub fn find_all(
             continue;
         }
         out.push(offset..end);
+        resume_at = end;
     }
     out
 }
@@ -233,5 +261,48 @@ mod tests {
         state.refresh("abc");
         assert_eq!(state.status, "无匹配");
         assert!(state.current_range().is_none());
+    }
+
+    /// 回归：重叠匹配曾让 `replace_all` 在 `hay[cursor..range.start]` 上 panic
+    /// （`byte range starts at 2 but ends at 1`）。
+    #[test]
+    fn overlapping_hits_do_not_overlap_and_replace_all_is_safe() {
+        let hits = find_all("aaa", "aa", true, false);
+        assert_eq!(hits, vec![0..2], "命中后必须从匹配末尾继续扫");
+        for pair in hits.windows(2) {
+            assert!(pair[0].end <= pair[1].start);
+        }
+
+        let mut state = SearchState::default();
+        state.query = "aa".into();
+        state.replacement = "b".into();
+        state.refresh("aaa");
+        let (out, count) = state.replace_all("aaa").unwrap();
+        assert_eq!(out, "ba");
+        assert_eq!(count, 1);
+    }
+
+    /// 同一个字符被重叠命中时也不能 panic（`"abababa"` 搜 `"aba"`）。
+    #[test]
+    fn adjacent_overlap_under_cursor_stays_consistent() {
+        let mut state = SearchState::default();
+        state.query = "aba".into();
+        state.replacement = "X".into();
+        state.refresh("abababa");
+        assert_eq!(state.matches, vec![0..3, 4..7]);
+        let (out, count) = state.replace_all("abababa").unwrap();
+        assert_eq!(out, "XbX");
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn truncation_is_flagged_in_status() {
+        let mut state = SearchState::default();
+        state.query = "a".into();
+        let hay = "a".repeat(MAX_MATCHES + 50);
+        state.refresh(&hay);
+        assert_eq!(state.matches.len(), MAX_MATCHES);
+        assert!(state.truncated);
+        assert!(state.status.ends_with('+'), "状态栏应提示还有更多：{}", state.status);
     }
 }

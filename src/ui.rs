@@ -12,7 +12,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::highlighter::HighlightTheme;
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, TabSize};
+use gpui_kit::component::input::{
+    Editor, EditorState, InputEvent, OverviewRulerDecoration, OverviewRulerDecorationCollection,
+    OverviewRulerLane, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, TabSize,
+};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
@@ -35,6 +38,7 @@ use crate::search::SearchState;
 use crate::session::Session;
 use crate::settings::{CodeTheme, ImageBackdrop, Settings, UiTheme};
 use crate::single_instance::Instance;
+use crate::update;
 
 const ACCENT: u32 = 0xD1441A;
 
@@ -56,16 +60,18 @@ enum SettingsPage {
     Editor,
     Preview,
     Files,
+    Update,
     Keys,
 }
 
 impl SettingsPage {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Typography,
         Self::Editor,
         Self::Preview,
         Self::Files,
+        Self::Update,
         Self::Keys,
     ];
 
@@ -76,6 +82,7 @@ impl SettingsPage {
             Self::Editor => "编辑器",
             Self::Preview => "预览",
             Self::Files => "文件与会话",
+            Self::Update => "更新",
             Self::Keys => "快捷键",
         }
     }
@@ -87,6 +94,7 @@ impl SettingsPage {
             Self::Editor => "行号、换行与缩进",
             Self::Preview => "Markdown 与图片预览",
             Self::Files => "自动保存、会话恢复与 Windows 集成",
+            Self::Update => "版本检查与自动更新",
             Self::Keys => "全部快捷键一览",
         }
     }
@@ -138,6 +146,11 @@ struct Doc {
     lines: usize,
     outline: Vec<OutlineItem>,
     mtime: Option<SystemTime>,
+    /// 查找命中的底色块。跟着 editor 走：编辑器被重建后集合失效，必须置回
+    /// `None` 让下次查找重新创建。
+    find_marks: Option<RangeDecorationCollection>,
+    /// 滚动条上的命中刻度，同样跟着 editor 走。
+    find_ruler: Option<OverviewRulerDecorationCollection>,
 }
 
 impl Doc {
@@ -244,6 +257,18 @@ pub struct RustOpenApp {
     hotkey_rx: Receiver<Vec<PathBuf>>,
     /// 设置面板正在等待用户按下组合键。
     capturing_hotkey: bool,
+    /// 状态栏编码徽章弹出的「按哪种编码重新打开」小面板。
+    encoding_menu: bool,
+    /// 更新检查 / 下载的后台通道。`Some` 表示有任务在跑。
+    update_rx: Option<Receiver<crate::update::Progress>>,
+    /// 更新这一行显示的文字（状态、进度、结果）。
+    update_note: String,
+    /// 已下载并校验通过、等着用户点「立即重启并更新」的包。
+    update_staged: Option<crate::update::Staged>,
+    /// 上一次检查到的最新版本，用于「跳过这个版本」。
+    update_latest: String,
+    /// 上次「启动时检查」的时刻，避免每 tick 都发请求。
+    last_update_check: Instant,
     _ticker: Task<()>,
 }
 
@@ -344,6 +369,12 @@ impl RustOpenApp {
             hotkey_tx,
             hotkey_rx,
             capturing_hotkey: false,
+            encoding_menu: false,
+            update_rx: None,
+            update_note: String::new(),
+            update_staged: None,
+            update_latest: String::new(),
+            last_update_check: Instant::now(),
             _ticker: Task::ready(()),
         };
 
@@ -365,6 +396,12 @@ impl RustOpenApp {
             _ => {}
         })
         .detach();
+        // 光靠 `InputEvent::Change` 不够：键盘输入走的是另一条替换路径，
+        // 实测只有 `Focus` 会到订阅者手上。换成观察通知 —— 输入框只要有改动
+        // 就会 notify，这里再比对一次值，避免每帧全文重扫。
+        let query_watch = app.find_query_input.clone();
+        cx.observe(&query_watch, |app, _, cx| app.sync_find_query(cx))
+            .detach();
         let replace_input = app.find_replace_input.clone();
         cx.subscribe(&replace_input, |app, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -372,6 +409,10 @@ impl RustOpenApp {
             }
         })
         .detach();
+        // 和查找框同样的原因，输入事件不可靠，用观察兜住。
+        let replace_watch = app.find_replace_input.clone();
+        cx.observe(&replace_watch, |app, _, cx| app.sync_find_replacement(cx))
+            .detach();
 
         if files.is_empty() {
             let restored: Vec<PathBuf> = if app.settings.restore_session {
@@ -404,8 +445,87 @@ impl RustOpenApp {
         app
     }
 
-    fn start_ticker(&mut self, cx: &mut Context<Self>) {
-        self._ticker = cx.spawn(async move |this, cx| loop {
+    /// 后台任务的结局落到界面上。四种结局四条文案，不用再猜。
+    fn finish_update(&mut self, outcome: update::Outcome, cx: &mut Context<Self>) {
+        match outcome {
+            update::Outcome::UpToDate { current } => {
+                self.update_note = format!("已是最新版本（{current}）");
+                self.update_staged = None;
+            }
+            update::Outcome::Available(release) => {
+                self.update_latest = release.version.clone();
+                // 用户跳过过的版本只提示一句，不反复弹。
+                if !self.settings.update_skipped.is_empty()
+                    && self.settings.update_skipped == release.version
+                {
+                    self.update_note =
+                        format!("{} 可用（已跳过，可在下方取消跳过）", release.version);
+                } else {
+                    self.update_note = format!("发现新版本 {}", release.version);
+                }
+                self.update_staged = None;
+            }
+            update::Outcome::Staged(staged) => {
+                self.update_latest = staged.version.clone();
+                self.update_note = format!("已下载 {}，点「立即重启并更新」安装", staged.version);
+                self.update_staged = Some(staged);
+            }
+            update::Outcome::Failed(err) => {
+                self.update_note = err;
+                self.update_staged = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// 开始检查 + 下载。`probe_only` 为真时只查不下载。
+    fn start_update(&mut self, probe_only: bool, cx: &mut Context<Self>) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        let source = self.settings.update_source.clone();
+        self.update_note = "正在读取更新清单…".to_string();
+        self.update_staged = None;
+        self.update_rx = Some(update::spawn(move |progress| {
+            if probe_only {
+                update::run_probe(&source, progress)
+            } else {
+                update::run_check(&source, progress)
+            }
+        }));
+        cx.notify();
+    }
+
+    /// 把已下载的包换上去，然后重启自己。
+    fn apply_update(&mut self, cx: &mut Context<Self>) {
+        let Some(staged) = self.update_staged.clone() else {
+            return;
+        };
+        match update::apply(&staged.path) {
+            Ok(backup) => {
+                crate::logging::info(&format!(
+                    "更新到 {} 完成，旧程序备份在 {}",
+                    staged.version,
+                    backup.display()
+                ));
+                // 换完必须重启：当前进程还在跑旧映像。
+                match std::process::Command::new(update::restart_target()).spawn() {
+                    Ok(_) => std::process::exit(0),
+                    Err(err) => {
+                        self.update_note =
+                            format!("已更新到 {}，但自动重启失败（{err}），请手动重开", staged.version);
+                        cx.notify();
+                    }
+                }
+            }
+            Err(err) => {
+                self.update_note = err;
+                cx.notify();
+            }
+        }
+    }
+
+    fn start_ticker(&mut self, cx: &mut Context<Self>) {        self._ticker = cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(700))
                 .await;
@@ -603,6 +723,13 @@ impl RustOpenApp {
                 self.settings.auto_reload = defaults.auto_reload;
                 self.settings.restore_session = defaults.restore_session;
             }
+            SettingsPage::Update => {
+                self.settings.update_source = defaults.update_source;
+                self.settings.update_on_start = defaults.update_on_start;
+                self.settings.update_skipped = defaults.update_skipped;
+                self.update_note.clear();
+                self.update_latest.clear();
+            }
             SettingsPage::Keys => {}
         }
         self.update_settings(window, cx);
@@ -693,8 +820,65 @@ impl RustOpenApp {
             self.pdf_jobs = pending;
         }
 
-        if let Some((kind, receiver)) = self.dialog.take() {
-            match receiver.try_recv() {
+        // 更新任务：后台线程把进度塞进通道，这里每 700ms 取一次。
+        if let Some(receiver) = self.update_rx.take() {
+            let mut keep = true;
+            loop {
+                match receiver.try_recv() {
+                    Ok(update::Progress::Status(text)) => {
+                        self.update_note = text;
+                        changed = true;
+                    }
+                    Ok(update::Progress::Bytes(got, total)) => {
+                        self.update_note = if total > 0 {
+                            format!(
+                                "正在下载：{:.1} / {:.1} MB（{}%）",
+                                got as f64 / 1_048_576.0,
+                                total as f64 / 1_048_576.0,
+                                got * 100 / total.max(1)
+                            )
+                        } else {
+                            format!("正在下载：{:.1} MB", got as f64 / 1_048_576.0)
+                        };
+                        changed = true;
+                    }
+                    Ok(update::Progress::Done(outcome)) => {
+                        self.finish_update(outcome, cx);
+                        keep = false;
+                        changed = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.update_note = "更新任务已结束，但没有回报结果".to_string();
+                        keep = false;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if keep {
+                self.update_rx = Some(receiver);
+            }
+        }
+
+        // 启动时检查更新：只在用户自己打开开关后才发请求，默认不联网。
+        if self.settings.update_on_start
+            && self.update_rx.is_none()
+            && self.update_staged.is_none()
+            && self.update_note.is_empty()
+            && self.last_update_check.elapsed() >= Duration::from_secs(5)
+        {
+            self.last_update_check = Instant::now();
+            let source = self.settings.update_source.clone();
+            self.update_note = "正在检查更新…".to_string();
+            self.update_rx = Some(update::spawn(move |progress| {
+                update::run_probe(&source, progress)
+            }));
+            changed = true;
+        }
+
+        if let Some((kind, receiver)) = self.dialog.take() {            match receiver.try_recv() {
                 Ok(Some(path)) => {
                     match kind {
                         DialogKind::OpenFile | DialogKind::OpenFolder => {
@@ -986,6 +1170,8 @@ impl RustOpenApp {
             lines: 1,
             outline: Vec::new(),
             mtime: None,
+            find_marks: None,
+            find_ruler: None,
         });
         self.active = self.docs.len() - 1;
         let handle = editor.read(cx).focus_handle(cx);
@@ -1056,6 +1242,8 @@ impl RustOpenApp {
                 lines: 0,
                 outline: Vec::new(),
                 mtime,
+                find_marks: None,
+                find_ruler: None,
             });
             self.active = self.docs.len() - 1;
             self.pdf_jobs.push((key, receiver));
@@ -1090,6 +1278,8 @@ impl RustOpenApp {
                 lines: 0,
                 outline: Vec::new(),
                 mtime,
+                find_marks: None,
+                find_ruler: None,
             });
             self.active = self.docs.len() - 1;
             self.session.push_recent(path);
@@ -1158,6 +1348,8 @@ impl RustOpenApp {
             lines,
             outline,
             mtime,
+            find_marks: None,
+            find_ruler: None,
         });
         self.active = self.docs.len() - 1;
         self.session.push_recent(path);
@@ -1212,6 +1404,7 @@ impl RustOpenApp {
         if self.find.open {
             let hay = self.docs[index].text.to_string();
             self.find.refresh(&hay);
+            self.sync_find_marks(cx);
         }
         self.sync_session();
         cx.notify();
@@ -1389,6 +1582,9 @@ impl RustOpenApp {
             let read_only = self.docs[index].read_only;
             let editor = self.make_editor(&text, &new_lang, read_only, window, cx);
             self.docs[index].editor = Some(editor);
+            // 旧编辑器上的装饰集合随之作废，必须让下次查找重建。
+            self.docs[index].find_marks = None;
+            self.docs[index].find_ruler = None;
         }
         self.settings.last_dir = path
             .parent()
@@ -1415,7 +1611,10 @@ impl RustOpenApp {
             self.notify_message("重新载入失败".to_string(), cx);
             return;
         };
-        let read_only = decoded.read_only();
+        // 二进制文件就算解得出文本也不能写回：`open_path` 与这里必须用同一份判定，
+        // 否则打开时只读、重新载入后变成可写，一按 Ctrl+S 就把原文件毁了。
+        let binary = looks_binary_file(&path);
+        let read_only = decoded.read_only() || binary;
         let lang = self.docs[index].lang.clone();
         let editor = self.make_editor(&decoded.text, &lang, read_only, window, cx);
         let chars = decoded.text.chars().count();
@@ -1428,6 +1627,9 @@ impl RustOpenApp {
         let mtime = io::modified(&path);
         let doc = &mut self.docs[index];
         doc.editor = Some(editor);
+        // 编辑器和文本一起换了，旧的装饰集合已经没有对应的文档。
+        doc.find_marks = None;
+        doc.find_ruler = None;
         doc.text = SharedString::from(decoded.text);
         doc.encoding = decoded.encoding;
         doc.eol = decoded.eol;
@@ -1469,6 +1671,10 @@ impl RustOpenApp {
             self.active = self.docs.len() - 1;
         } else if index < self.active {
             self.active -= 1;
+        }
+        // 命中列表属于被关掉的那份文档，换个标签重新算。
+        if self.find.open {
+            self.refresh_find(cx);
         }
         self.sync_session();
         cx.notify();
@@ -1541,6 +1747,7 @@ impl RustOpenApp {
         let query = self.find.query.clone();
         let hay = self.active_text().unwrap_or_default();
         self.find.refresh(&hay);
+        self.sync_find_marks(cx);
         // 查找框是 1 行 Editor，自带 gpui-base 的输入管线，聚焦后中文输入法也能用。
         // 焦点与取值放到事件派发之后再执行：直接在当前窗口事件里更新实体，
         // 会和外层 dispatch_event 持有的 App 借用冲突（async_context.rs:66 panic）。
@@ -1556,6 +1763,11 @@ impl RustOpenApp {
 
     fn sync_find_query(&mut self, cx: &mut Context<Self>) {
         let query = self.find_query_input.read(cx).value().to_string();
+        // 观察通知比输入事件密集得多（光标移动、选中变化都会 notify），
+        // 值没变就别重扫全文。
+        if query == self.find.query {
+            return;
+        }
         self.find.query = query;
         self.refresh_find(cx);
     }
@@ -1591,6 +1803,8 @@ impl RustOpenApp {
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.find.close();
         self.sync_readonly_mode(cx);
+        // 关掉面板后命中块也要一起撤掉，否则文档上留着一片本来就无法操作的色块。
+        self.sync_find_marks(cx);
         let editor = self
             .docs
             .get(self.active)
@@ -1621,7 +1835,72 @@ impl RustOpenApp {
         if let Some(hay) = self.active_text() {
             self.find.set_query(query, &hay);
         }
+        self.sync_find_marks(cx);
         cx.notify();
+    }
+
+    /// 把查找命中画进编辑器：所有命中一层淡色块，当前这一处加重。
+    ///
+    /// 装饰集合挂在编辑器实体上，必须复用同一份句柄 —— 每次按键都新建一个
+    /// 集合会一直堆积。编辑器被重建（换语言 / 重新载入）时 `find_marks`
+    /// 已被置回 `None`，这里自然重新创建。
+    fn sync_find_marks(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.docs.get(self.active).and_then(|d| d.editor.clone()) else {
+            return;
+        };
+        let accent: Hsla = rgb(ACCENT).into();
+        let current = if self.find.open {
+            self.find.current_range()
+        } else {
+            None
+        };
+        let marks: Vec<RangeDecoration> = if self.find.open {
+            self.find
+                .matches
+                .iter()
+                .map(|range| {
+                    let color = if Some(range) == current.as_ref() {
+                        accent.opacity(0.35)
+                    } else {
+                        accent.opacity(0.16)
+                    };
+                    RangeDecoration::new(range.clone())
+                        .with_style(RangeDecorationStyle::Fill)
+                        .with_color(color)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // 标尺上的刻度只画当前命中：一万条刻度既看不清也白吃布局时间。
+        let ruler: Vec<OverviewRulerDecoration> = current
+            .map(|range| OverviewRulerDecoration::new(range).with_lane(OverviewRulerLane::Full))
+            .into_iter()
+            .collect();
+
+        let (marks_handle, ruler_handle) = {
+            let Some(doc) = self.docs.get_mut(self.active) else {
+                return;
+            };
+            match (doc.find_marks.clone(), doc.find_ruler.clone()) {
+                (Some(marks), Some(ruler)) => (marks, ruler),
+                _ => {
+                    let marks = editor.update(cx, |state, cx| {
+                        state.create_range_decorations_collection(Vec::new(), cx)
+                    });
+                    let ruler = editor.update(cx, |state, cx| {
+                        state.create_overview_ruler_decorations_collection(Vec::new(), cx)
+                    });
+                    if let Some(doc) = self.docs.get_mut(self.active) {
+                        doc.find_marks = Some(marks.clone());
+                        doc.find_ruler = Some(ruler.clone());
+                    }
+                    (marks, ruler)
+                }
+            }
+        };
+        marks_handle.set(marks, cx);
+        ruler_handle.set(ruler, cx);
     }
 
     /// 查找面板打开时接管几个组合键；字符输入交给查找框自己的输入管线。
@@ -1671,6 +1950,8 @@ impl RustOpenApp {
         if let Some(editor) = self.docs.get(self.active).and_then(|d| d.editor.clone()) {
             editor.update(cx, |state, cx| state.set_selected_range(range, cx));
         }
+        // 当前命中换了位置，色块和标尺刻度要跟着换。
+        self.sync_find_marks(cx);
         cx.notify();
     }
 
@@ -1744,6 +2025,7 @@ impl RustOpenApp {
         self.rebuild_outline(cx);
         let hay = self.active_text().unwrap_or_default();
         self.find.refresh(&hay);
+        self.sync_find_marks(cx);
         if let Some(doc) = self.docs.get_mut(self.active) {
             doc.chars = doc.text.chars().count();
             doc.lines = doc.text.lines().count().max(1);
@@ -1931,8 +2213,8 @@ impl RustOpenApp {
                 .unwrap_or(0);
             let total = SettingsPage::ALL.len();
             let target = match key {
-                "1" | "2" | "3" | "4" | "5" | "6" if control => {
-                    Some(SettingsPage::ALL[(key.as_bytes()[0] - b'1') as usize])
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" if control => {
+                    SettingsPage::ALL.get((key.as_bytes()[0] - b'1') as usize).copied()
                 }
                 "up" => Some(SettingsPage::ALL[(here + total - 1) % total]),
                 "down" => Some(SettingsPage::ALL[(here + 1) % total]),
@@ -1982,8 +2264,17 @@ impl RustOpenApp {
                 self.show_settings = !self.show_settings;
                 cx.notify();
             }
+            (true, false, "q") => {
+                // 菜单里一直写着 Ctrl+Q；这里补上对应分支，否则只有点菜单能退。
+                if self.request_close(window, cx) {
+                    window.remove_window();
+                }
+            }
             (false, false, "escape") => {
-                if self.pending_close {
+                if self.encoding_menu {
+                    self.encoding_menu = false;
+                    cx.notify();
+                } else if self.pending_close {
                     self.pending_close = false;
                     cx.notify();
                 } else if self.show_settings {
@@ -2217,6 +2508,43 @@ impl RustOpenApp {
                         cx.notify();
                     },
                 ));
+                // 最近打开：`session.recent` 一直存着 12 条，之前只有启动时才会
+                // 被读取，菜单里没有入口。已经开着的文件不再重复列出来 —— 右侧
+                // 标签栏已经有一份，重复只会让菜单变长。
+                let recent = self.recent_menu_items();
+                if !recent.is_empty() {
+                    items.push(Self::menu_sep(&theme));
+                    items.push(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .text_size(px(11.0))
+                            .text_color(theme.colors.muted_foreground)
+                            .child("最近打开")
+                            .into_any_element(),
+                    );
+                    for (slot, target) in recent.into_iter().enumerate() {
+                        let name = target
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| target.display().to_string());
+                        let hint = target
+                            .parent()
+                            .map(|p| truncate_path(&p.display().to_string(), 44))
+                            .unwrap_or_default();
+                        items.push(Self::menu_item_owned(
+                            &theme,
+                            entity,
+                            format!("menu-recent-{slot}"),
+                            IconName::File,
+                            name,
+                            hint,
+                            move |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                                app.open_path(&target, window, cx);
+                            },
+                        ));
+                    }
+                }
                 8.0
             }
             Menu::Edit => {
@@ -2500,6 +2828,89 @@ impl RustOpenApp {
             .into_any_element()
     }
 
+    /// `menu_item` 的运行时文本版：最近打开的路径、文件名都是运行时才知道的，
+    /// 塞不进 `&'static str`。
+    fn menu_item_owned<H>(
+        theme: &Theme,
+        entity: &Entity<Self>,
+        id: String,
+        icon: IconName,
+        label: String,
+        shortcut: String,
+        handler: H,
+    ) -> AnyElement
+    where
+        H: Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    {
+        let entity = entity.clone();
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .text_sm()
+            .text_color(theme.colors.foreground)
+            .hover(|style| style.bg(theme.colors.list_hover))
+            .on_click(move |_, window, cx| {
+                entity.update(cx, |app, cx| {
+                    app.menu = None;
+                    handler(app, window, cx);
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .w(px(18.0))
+                    .flex()
+                    .items_center()
+                    .child(
+                        Icon::new(icon)
+                            .with_size(Size::Small)
+                            .text_color(theme.colors.foreground.opacity(0.62)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(label),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.colors.muted_foreground)
+                    .whitespace_nowrap()
+                    .child(shortcut),
+            )
+            .into_any_element()
+    }
+
+    /// 「最近打开」里可以列出来的文件：跳过已经不存在的路径，以及已经开着的
+    /// 标签（右侧标签栏已经有一份）。
+    fn recent_menu_items(&self) -> Vec<PathBuf> {
+        const MENU_LIMIT: usize = 8;
+        let open: Vec<String> = self
+            .docs
+            .iter()
+            .filter(|doc| !doc.key.is_empty())
+            .map(|doc| doc.key.clone())
+            .collect();
+        self.session
+            .recent
+            .iter()
+            .filter(|path| path.is_file())
+            .filter(|path| !open.contains(&Self::canonical_key(path)))
+            .take(MENU_LIMIT)
+            .cloned()
+            .collect()
+    }
+
     fn icon_button<H>(
         theme: &Theme,
         entity: &Entity<Self>,
@@ -2577,6 +2988,10 @@ impl RustOpenApp {
                         pick_entity.update(cx, |app, cx| {
                             app.active = index;
                             app.sync_readonly_mode(cx);
+                            // 命中列表属于上一份文档，换标签要按新文档重算。
+                            if app.find.open {
+                                app.refresh_find(cx);
+                            }
                             app.sync_session();
                             cx.notify();
                         });
@@ -3274,7 +3689,7 @@ impl RustOpenApp {
             .into_any_element()
     }
 
-    fn status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn status_bar(&self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let doc = self.docs.get(self.active);
         let path = match doc {
@@ -3337,7 +3752,6 @@ impl RustOpenApp {
             meta.push(format!("Ln {line}, Col {col}"));
             meta.push(format!("{} 行", doc.map(|d| d.lines).unwrap_or(0)));
             meta.push(size);
-            meta.push(encoding.to_string());
             meta.push(eol.to_string());
             meta.push(lang);
         }
@@ -3383,7 +3797,204 @@ impl RustOpenApp {
             .gap_3()
             .flex_shrink_0()
             .children(meta.into_iter().map(|item| div().child(item)));
+        let right = if is_image || is_pdf {
+            right
+        } else {
+            // 编码单独做成可点徽章：解错了当场就能换一种重开，不用去猜设置里
+            // 有没有这个开关。
+            let entity = entity.clone();
+            let encoding = encoding.to_string();
+            let open = self.encoding_menu;
+            right.child(
+                div()
+                    .id("status-encoding")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.colors.list_hover))
+                    .on_click(move |_, _window, cx| {
+                        entity.update(cx, |app, cx| {
+                            app.encoding_menu = !app.encoding_menu;
+                            cx.notify();
+                        });
+                    })
+                    .child(encoding)
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .with_size(Size::XSmall),
+                    ),
+            )
+        };
         bar.child(right).into_any_element()
+    }
+
+    /// 状态栏编码徽章弹出的面板：按指定编码重新解码当前文件。
+    ///
+    /// 必须挂在根节点上绝对定位 —— 状态栏只有 26px 高，塞在里面的弹层会被裁掉。
+    fn encoding_popup(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let current = self
+            .docs
+            .get(self.active)
+            .map(|d| d.encoding)
+            .unwrap_or(io::Encoding::Utf8);
+        let choices = [
+            io::Encoding::Utf8,
+            io::Encoding::Utf8Bom,
+            io::Encoding::Gbk,
+            io::Encoding::Utf16Le,
+            io::Encoding::Utf16Be,
+        ];
+
+        let mut panel = div()
+            .id("encoding-popup")
+            .absolute()
+            .right(px(12.0))
+            .bottom(px(30.0))
+            .w(px(196.0))
+            .p_1()
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .bg(theme.colors.popover)
+            .border_1()
+            .border_color(theme.colors.border)
+            .rounded_md()
+            .shadow_md()
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(11.0))
+                    .text_color(theme.colors.muted_foreground)
+                    .child("按哪种编码重新打开"),
+            );
+
+        for encoding in choices {
+            let entity = entity.clone();
+            let active = encoding == current;
+            panel = panel.child(
+                div()
+                    .id(format!("encoding-choice-{:?}", encoding))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_sm()
+                    .cursor_pointer()
+                    .text_color(if active {
+                        theme.colors.accent
+                    } else {
+                        theme.colors.foreground
+                    })
+                    .hover(|style| style.bg(theme.colors.list_hover))
+                    .on_click(move |_, window, cx| {
+                        entity.update(cx, |app, cx| app.switch_encoding(encoding, window, cx));
+                    })
+                    .child(div().w(px(10.0)).child(if active { "·" } else { "" }))
+                    .child(encoding.label()),
+            );
+        }
+
+        // 点面板以外的地方关掉它。放在面板下层，先铺满整个窗口。
+        div()
+            .id("encoding-popup-layer")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(
+                div()
+                    .id("encoding-popup-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|app, _, _window, cx| {
+                        app.encoding_menu = false;
+                        cx.notify();
+                    })),
+            )
+            .child(panel)
+            .into_any_element()
+    }
+
+    /// 按指定编码把当前文件重新读一遍。
+    ///
+    /// 有未保存的修改就拒绝 —— 重解码会把编辑器里的内容整体换掉，直接做等于
+    /// 静默丢改动。
+    fn switch_encoding(
+        &mut self,
+        encoding: io::Encoding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.encoding_menu = false;
+        let Some(doc) = self.docs.get(self.active) else {
+            cx.notify();
+            return;
+        };
+        if doc.dirty {
+            self.notify_message("文件有未保存的修改，先保存再换编码".to_string(), cx);
+            cx.notify();
+            return;
+        }
+        let Some(path) = doc.path.clone() else {
+            self.notify_message("还没保存的文件没有原始字节可解码".to_string(), cx);
+            cx.notify();
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            self.notify_message("读不到文件".to_string(), cx);
+            cx.notify();
+            return;
+        };
+        let decoded = io::decode_as(&bytes, encoding);
+        let read_only = decoded.read_only() || io::looks_binary(&bytes);
+        let lang = self.docs[self.active].lang.clone();
+        let editor = self.make_editor(&decoded.text, &lang, read_only, window, cx);
+        let chars = decoded.text.chars().count();
+        let lines = decoded.text.lines().count().max(1);
+        let outline = if self.outline_open {
+            outline::outline_for(&lang, &decoded.text)
+        } else {
+            Vec::new()
+        };
+        let label = decoded.encoding.label().to_string();
+        let lossy = decoded.lossy;
+        let mtime = io::modified(&path);
+        let doc = &mut self.docs[self.active];
+        doc.editor = Some(editor);
+        doc.find_marks = None;
+        doc.find_ruler = None;
+        doc.text = SharedString::from(decoded.text);
+        doc.encoding = decoded.encoding;
+        doc.eol = decoded.eol;
+        doc.read_only = read_only;
+        doc.stale = false;
+        doc.mtime = mtime;
+        doc.chars = chars;
+        doc.lines = lines;
+        doc.outline = outline;
+        if self.find.open {
+            self.refresh_find(cx);
+        }
+        self.focus_active(window, cx);
+        let mut message = format!("已按 {label} 解码");
+        if lossy {
+            message.push_str("；有解不出的字节，这份内容只读");
+        }
+        self.notify_message(message, cx);
+        cx.notify();
     }
 
 // ------------------------------------------------------------- 设置窗口
@@ -3454,7 +4065,7 @@ impl RustOpenApp {
                         div()
                             .text_xs()
                             .text_color(theme.colors.muted_foreground)
-                            .child("Esc 关闭 · ↑↓ 或 Ctrl 1–6 分页"),
+                            .child("Esc 关闭 · ↑↓ 或 Ctrl 1–7 分页"),
                     ),
             );
 
@@ -4008,6 +4619,30 @@ impl RustOpenApp {
                         ),
                         settings_row(
                             &theme,
+                            "默认程序",
+                            Some(default_app_hint().into()),
+                            {
+                                let entity = entity.clone();
+                                Button::new("default-apps")
+                                    .label("去设置…")
+                                    .small()
+                                    .on_click(move |_, _, cx| {
+                                        entity.update(cx, |app, cx| {
+                                            match crate::shellmenu::open_default_apps() {
+                                                Ok(()) => app.notify_message(
+                                                    "已打开系统「默认应用」设置：找到 RustOpen 后点一次「设为默认值」。"
+                                                        .to_string(),
+                                                    cx,
+                                                ),
+                                                Err(err) => app
+                                                    .notify_message(format!("打不开设置：{err}"), cx),
+                                            }
+                                        });
+                                    })
+                            },
+                        ),
+                        settings_row(
+                            &theme,
                             "全局热键",
                             Some("在资源管理器里选中文件后按此键直接打开".into()),
                             div()
@@ -4040,6 +4675,166 @@ impl RustOpenApp {
                                 }),
                         ),
                     ],
+                ));
+            }
+
+            SettingsPage::Update => {
+                let busy = self.update_rx.is_some();
+                let note = if self.update_note.is_empty() {
+                    "还没有检查过".to_string()
+                } else {
+                    self.update_note.clone()
+                };
+
+                // 「检查」永远可用；「立即更新」只有在包已经下载并校验过、
+                // 且没有任务在跑时才真正动手，否则只提示一句。
+                let check_button = {
+                    let entity = entity.clone();
+                    Button::new("update-check")
+                        .label(if busy { "检查中…" } else { "检查并下载" })
+                        .small()
+                        .when(!busy, |b| b.primary())
+                        .on_click(move |_, _, cx| {
+                            entity.update(cx, |app, cx| app.start_update(false, cx));
+                        })
+                };
+
+                let install_button = {
+                    let entity = entity.clone();
+                    let ready = self.update_staged.is_some();
+                    Button::new("update-apply")
+                        .label("立即重启并更新")
+                        .small()
+                        .when(ready, |b| b.primary())
+                        .on_click(move |_, _, cx| {
+                            entity.update(cx, |app, cx| {
+                                if app.update_staged.is_some() {
+                                    app.apply_update(cx);
+                                } else {
+                                    app.notify_message(
+                                        "先点「检查并下载」把新版本取下来".to_string(),
+                                        cx,
+                                    );
+                                }
+                            });
+                        })
+                };
+
+                let source_text = if s.update_source.trim().is_empty() {
+                    format!("内置地址：{}", update::DEFAULT_SOURCE)
+                } else {
+                    format!("自定义：{}", truncate_path(&s.update_source, 56))
+                };
+
+                let mut rows = vec![
+                    settings_row(
+                        &theme,
+                        "当前版本",
+                        Some(source_text.into()),
+                        div()
+                            .text_sm()
+                            .font_family(s.mono_font.clone())
+                            .child(update::current_version()),
+                    ),
+                    settings_row(
+                        &theme,
+                        "检查更新",
+                        Some(note.into()),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(check_button)
+                            .child(install_button),
+                    ),
+                    settings_row(
+                        &theme,
+                        "启动时检查",
+                        Some("关闭时完全不联网，只有手动点检查才发请求".into()),
+                        settings_switch("update-on-start", entity, s.update_on_start, |app, on| {
+                            app.settings.update_on_start = on
+                        }),
+                    ),
+                ];
+
+                if !self.update_latest.is_empty() {
+                    let skipped = s.update_skipped == self.update_latest;
+                    rows.push(settings_row(
+                        &theme,
+                        "版本提醒",
+                        Some(format!("最新版本 {}", self.update_latest).into()),
+                        {
+                            let entity = entity.clone();
+                            let latest = self.update_latest.clone();
+                            Button::new("update-skip")
+                                .label(if skipped { "取消跳过" } else { "跳过这个版本" })
+                                .small()
+                                .on_click(move |_, _, cx| {
+                                    let latest = latest.clone();
+                                    entity.update(cx, |app, cx| {
+                                        app.settings.update_skipped =
+                                            if app.settings.update_skipped == latest {
+                                                String::new()
+                                            } else {
+                                                latest.clone()
+                                            };
+                                        let _ = app.settings.save();
+                                        let message = if app.settings.update_skipped.is_empty() {
+                                            "不再跳过，下次会正常提示".to_string()
+                                        } else {
+                                            format!("已跳过 {latest}，只提示不打扰")
+                                        };
+                                        app.notify_message(message, cx);
+                                    });
+                                })
+                        },
+                    ));
+                }
+
+                groups.push(settings_group(&theme, Some("版本更新"), rows));
+
+                // 有更新说明时把它显示出来：Release 正文里通常写着改了什么。
+                if let Some(staged) = &self.update_staged {
+                    if !staged.notes.trim().is_empty() {
+                        groups.push(settings_group(
+                            &theme,
+                            Some("这次更新改了什么"),
+                            vec![div()
+                                .px_3()
+                                .py_3()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(theme.colors.muted_foreground)
+                                .children(
+                                    staged
+                                        .notes
+                                        .lines()
+                                        .take(12)
+                                        .map(|line| div().child(line.to_string())),
+                                )
+                                .into_any_element()],
+                        ));
+                    }
+                }
+
+                groups.push(settings_group(
+                    &theme,
+                    Some("更新是怎么做的"),
+                    vec![div()
+                        .px_3()
+                        .py_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.colors.muted_foreground)
+                        .child("· 只替换 rustopen.exe，设置、会话、PDF 缓存都不动")
+                        .child("· 下载完先校验 SHA-256，对不上就丢弃，不会装进去")
+                        .child("· 旧版本留在同目录的 rustopen.old.exe，出问题可以直接改回来")
+                        .child("· 装在 Program Files 下时可能因权限失败，此时会明确告诉你")
+                        .into_any_element()],
                 ));
             }
 
@@ -4385,7 +5180,7 @@ impl Render for RustOpenApp {
                         )
                     }),
             )
-            .child(self.status_bar(cx));
+            .child(self.status_bar(&entity, cx));
 
         if self.menu.is_some() {
             root = root.child(self.menu_overlay(&entity, cx));
@@ -4395,6 +5190,9 @@ impl Render for RustOpenApp {
         }
         if self.pending_close || self.pending_close_tab.is_some() {
             root = root.child(self.confirm_dialog(&entity, cx));
+        }
+        if self.encoding_menu {
+            root = root.child(self.encoding_popup(&entity, cx));
         }
         root
     }
@@ -4518,6 +5316,22 @@ fn settings_nav_item(
             });
         })
         .into_any_element()
+}
+
+/// 「默认程序」这一行的说明：Windows 的默认程序是系统决定的事，我们只能注册
+/// 能力、把用户送到设置页，然后把实际生效的结果读回来给用户看。
+fn default_app_hint() -> String {
+    match crate::shellmenu::default_handler(".md") {
+        Some(exe) if crate::shellmenu::is_own_exe(&exe) => "`.md` 当前默认：RustOpen".to_string(),
+        Some(exe) => {
+            let name = exe
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| exe.display().to_string());
+            format!("`.md` 当前默认：{name}（Windows 需要你在系统设置里点一次确认）")
+        }
+        None => "`.md` 当前未设置默认程序".to_string(),
+    }
 }
 
 /// 一组设置：一张卡片，行与行之间插一条 1px 细线，行自己不带边框。
@@ -4901,6 +5715,20 @@ fn truncate_path(path: &str, max: usize) -> String {
     format!("{head}…{tail}")
 }
 
+
+/// 二进制文件判定：`open_path` 与 `reload_active` 必须用同一份，否则会出现
+/// 「打开时只读、重新载入后变可写」。读不出来就当文本，交给后面的解码去判。
+fn looks_binary_file(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 8192];
+    match file.read(&mut buf) {
+        Ok(read) => io::looks_binary(&buf[..read]),
+        Err(_) => false,
+    }
+}
 
 /// 名字结尾连续出现的 ASCII 字母（小写化），用于识别「扩展名粘在名字后面」的文件。
 fn trailing_letters(name: &str) -> String {

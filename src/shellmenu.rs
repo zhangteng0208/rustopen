@@ -24,6 +24,12 @@ pub const VERB_NAME: &str = "RustOpen";
 pub const PROGID: &str = "RustOpen.Document";
 pub const MENU_LABEL: &str = "用 RustOpen 打开";
 
+/// Windows 10/11「默认应用」列表只认 `Capabilities` + `RegisteredApplications`。
+/// 少了这两块，即使用户想手动指定 RustOpen，在设置界面里也找不到它。
+/// （`.reg` 文本里根键必须写全 `HKEY_CURRENT_USER`，所以这里只留相对路径。）
+pub const CAP_PATH: &str = r"Software\RustOpen\Capabilities";
+pub const REGISTERED_APPS_VALUE: &str = "RustOpen";
+
 const LEGACY_VERB_NAME: &str = "RustNote";
 const LEGACY_PROGID: &str = "RustNote.Document";
 
@@ -217,6 +223,29 @@ pub fn reg_text() -> String {
             "\r\n[HKEY_CURRENT_USER\\Software\\Classes\\{ext}\\OpenWithProgids]\r\n\"{PROGID}\"=hex(0):\r\n"
         ));
     }
+
+    // Capabilities + RegisteredApplications：让 RustOpen 出现在
+    // 「设置 → 应用 → 默认应用」的候选列表里。缺这两块时，用户连手动
+    // 指定它的入口都找不到，只能看着「默认程序」按钮点了没反应。
+    //
+    // 注意：`.reg` 文件里的根键必须写全 `HKEY_CURRENT_USER`，`HKCU` 缩写
+    // 只对 `reg.exe` 命令行有效，写进文件会被当成普通键名。
+    s.push_str(&format!(
+        "\r\n[HKEY_CURRENT_USER\\{CAP_PATH}]\r\n\"ApplicationName\"=\"RustOpen\"\r\n"
+    ));
+    s.push_str("\"ApplicationDescription\"=\"打开日常文件的原生阅读器：编码无损、免安装、不联网\"\r\n");
+    s.push_str("\"ApplicationIcon\"=");
+    s.push_str(&format!("\"{icon}\"\r\n"));
+    s.push_str(&format!(
+        "[HKEY_CURRENT_USER\\{CAP_PATH}\\FileAssociations]\r\n"
+    ));
+    for ext in SUPPORTED {
+        s.push_str(&format!("\"{ext}\"=\"{PROGID}\"\r\n"));
+    }
+    s.push_str(&format!(
+        "\r\n[HKEY_CURRENT_USER\\Software\\RegisteredApplications]\r\n\"{REGISTERED_APPS_VALUE}\"=\"{}\"\r\n",
+        reg_escape(CAP_PATH)
+    ));
     s
 }
 
@@ -254,6 +283,14 @@ fn deletion_text(include_legacy: bool) -> String {
     if include_legacy {
         s.push_str(&format!("\"{LEGACY_PROGID}\"=-\r\n"));
     }
+    // Capabilities 是我们自己建的键，可以整体删除；`RegisteredApplications`
+    // 是共享键，只删自己那一个值。`.reg` 里根键须写全 `HKEY_CURRENT_USER`。
+    s.push_str(&format!(
+        "\r\n[-HKEY_CURRENT_USER\\{CAP_PATH}]\r\n"
+    ));
+    s.push_str(&format!(
+        "\r\n[HKEY_CURRENT_USER\\Software\\RegisteredApplications]\r\n\"{REGISTERED_APPS_VALUE}\"=-\r\n"
+    ));
     s
 }
 
@@ -338,6 +375,11 @@ fn first_quoted(command: &str) -> Option<&str> {
     let rest = &command[start + 1..];
     let end = rest.find('"')?;
     Some(&rest[..end])
+}
+
+/// 这个路径是否就是当前运行的 RustOpen。
+pub fn is_own_exe(path: &Path) -> bool {
+    same_path(path, &exe_path())
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -453,16 +495,118 @@ pub fn doctor_report() -> String {
             "未注册"
         }
     ));
-    let data = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("RustOpen");
+    let data = crate::paths::data_dir();
     lines.push(format!("配置目录：{}", data.display()));
     lines.push(format!(
         "配置文件：{}",
         data.join("settings.json").display()
     ));
+    // 默认程序的实际生效值：读系统句柄，而不是去猜 UserChoice 哈希。
+    lines.push(format!(
+        "默认 .md：{}",
+        match default_handler(".md") {
+            Some(exe) if same_path(&exe, &exe_path()) => "RustOpen（就是本程序）".to_string(),
+            Some(exe) => format!("{}（未设为 RustOpen）", exe.display()),
+            None => "未设置".to_string(),
+        }
+    ));
     lines.join("\n")
+}
+
+/// 查询某个扩展名**实际生效**的打开程序。
+///
+/// 走 `AssocQueryStringW`，让系统自己解开 `UserChoice` 的哈希——我们去读那份
+/// 二进制只会解出一堆看不懂的东西，而且篡改它会让 Windows 判定为关联劫持。
+pub fn default_handler(ext: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let wide_ext: Vec<u16> = ext.encode_utf16().chain(std::iter::once(0)).collect();
+        let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let mut size: u32 = 1024;
+        let mut buf = vec![0u16; size as usize];
+        let flags = ASSOCF_NONE;
+        let rc = unsafe {
+            AssocQueryStringW(
+                flags,
+                ASSOCSTR_EXECUTABLE,
+                wide_ext.as_ptr(),
+                verb.as_ptr(),
+                buf.as_mut_ptr(),
+                &mut size,
+            )
+        };
+        if rc != S_OK {
+            return None;
+        }
+        let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        let path = PathBuf::from(OsString::from_wide(&buf[..end]));
+        // 系统常用 `%SystemRoot%\system32\NOTEPAD.EXE` 这类全路径返回。
+        return if path.as_os_str().is_empty() {
+            None
+        } else {
+            Some(path)
+        };
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ext;
+        None
+    }
+}
+
+/// 打开「默认应用」设置界面，并尽量定位到 RustOpen 自己那一格。
+///
+/// 三级回退：Win11 的深链 → 控制面板的默认程序页 → 老式关联界面。
+/// 无论哪一级，最后都需要用户点一次「确定」——这是 Windows 的设计，
+/// 我们不绕过它（绕过就得改 `UserChoice` 哈希，会被判成关联劫持）。
+pub fn open_default_apps() -> Result<(), String> {
+    let deep_link = "ms-settings:defaultapps?registeredAppUser=RustOpen";
+    if spawn_detached("rundll32.exe", &["url.dll,FileProtocolHandler", deep_link]) {
+        return Ok(());
+    }
+    if spawn_detached(
+        "control.exe",
+        &["/name", "Microsoft.DefaultPrograms", "/page", "pageDefaultProgram"],
+    ) {
+        return Ok(());
+    }
+    Err("无法打开系统设置，请手动到「设置 → 应用 → 默认应用」中指定 RustOpen".to_string())
+}
+
+/// 启动一个不等待的 GUI 程序（不弹控制台窗口）。
+fn spawn_detached(exe: &str, args: &[&str]) -> bool {
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn().is_ok()
+}
+
+#[cfg(windows)]
+const ASSOCF_NONE: u32 = 0;
+#[cfg(windows)]
+const ASSOCSTR_EXECUTABLE: u32 = 2;
+#[cfg(windows)]
+const S_OK: i32 = 0;
+
+#[cfg(windows)]
+#[link(name = "shlwapi")]
+extern "system" {
+    fn AssocQueryStringW(
+        flags: u32,
+        string: u32,
+        assoc: *const u16,
+        extra: *const u16,
+        out: *mut u16,
+        out_len: *mut u32,
+    ) -> i32;
 }
 
 /// 简单的系统消息框（GUI 子系统下 `println!` 没人看得见）。
@@ -520,6 +664,32 @@ mod tests {
             "per-extension OpenWithProgids missing"
         );
         assert!(t.contains(r"Software\Classes\.rs\OpenWithProgids]"));
+    }
+
+    /// 没有 Capabilities + RegisteredApplications，RustOpen 不会出现在
+    /// 「设置 → 默认应用」的候选列表里，用户连手动指定的入口都找不到。
+    #[test]
+    fn reg_text_registers_capabilities_for_default_apps() {
+        let t = reg_text();
+        assert!(
+            t.contains(r"[HKEY_CURRENT_USER\Software\RustOpen\Capabilities]"),
+            "缺少 Capabilities 键"
+        );
+        assert!(t.contains("\"ApplicationName\"=\"RustOpen\""));
+        assert!(t.contains(r"Capabilities\FileAssociations]"));
+        assert!(t.contains("\".md\"=\"RustOpen.Document\""));
+        assert!(
+            t.contains(r"[HKEY_CURRENT_USER\Software\RegisteredApplications]"),
+            "缺少 RegisteredApplications 键"
+        );
+        assert!(t.contains("\"RustOpen\"=\"Software\\\\RustOpen\\\\Capabilities\""));
+    }
+
+    #[test]
+    fn deletion_text_removes_capabilities() {
+        let t = deletion_text(false);
+        assert!(t.contains(r"[-HKEY_CURRENT_USER\Software\RustOpen\Capabilities]"));
+        assert!(t.contains("\"RustOpen\"=-"), "共享键只能删自己的值");
     }
 
     #[test]
