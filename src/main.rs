@@ -153,6 +153,12 @@ fn handle_cli(args: &[String]) -> bool {
                         } else {
                             text.push_str("\n结论：已是最新");
                         }
+                        // 下载地址单独列一行：指向 API 端点而不是 download 链接时，
+                        // 下载到的会是 JSON，这是排查更新问题最快的一条线索。
+                        text.push_str(&format!(
+                            "\n下载地址：{}（{} 字节）",
+                            release.url, release.size
+                        ));
                         if !release.notes.is_empty() {
                             text.push_str(&format!("\n\n更新说明：\n{}", release.notes));
                         }

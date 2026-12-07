@@ -22,7 +22,7 @@
 //! 一发 Release 就能用，不必自己再搭一个清单文件。
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -31,6 +31,8 @@ use serde::Deserialize;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 /// 程序本体上限 200 MB：超过这个数一定是搞错了，直接放弃而不是把磁盘写满。
 const MAX_APP_BYTES: usize = 200 * 1024 * 1024;
+/// 程序本体下限：真实的 exe 是几十 MB，几百字节的东西一定是 JSON 或错误页。
+const MIN_APP_BYTES: u64 = 512 * 1024;
 
 /// 默认检查地址。仓库一发 Release 就能工作，无需额外配置。
 pub const DEFAULT_SOURCE: &str =
@@ -178,6 +180,13 @@ impl Release {
         let mut url = raw.url.trim().to_string();
         let mut sha256 = raw.sha256.trim().to_ascii_lowercase();
         let mut size = raw.size;
+
+        // GitHub 的 release 载荷顶层也有一个 `url`，但它是 API 端点
+        // （`…/releases/<id>`），照着它下载只会把这段 JSON 本身写进 exe。
+        // 只要带了 assets，就一律以 assets 里的下载地址为准。
+        if !raw.assets.is_empty() {
+            url.clear();
+        }
 
         // GitHub Release：从 assets 里挑 exe，再找同名 .sha256 旁注文件。
         if url.is_empty() && !raw.assets.is_empty() {
@@ -648,6 +657,29 @@ pub fn stage(
     }
     file.flush().map_err(|err| format!("落盘失败：{err}"))?;
     drop(file);
+
+    // 拿到手的必须是程序本体：更新源偶尔会返回 JSON 或 HTML 错误页，
+    // 一次 200 的响应不代表拿到了 exe。先看体量与 PE 头，再做哈希。
+    let got = fs::metadata(&partial).map(|meta| meta.len()).unwrap_or(0);
+    if got < MIN_APP_BYTES {
+        let _ = fs::remove_file(&partial);
+        return Err(format!(
+            "下载到的内容只有 {got} 字节，不是程序本体（更新源可能返回了 JSON 或错误页）"
+        ));
+    }
+    if total > 0 && got != total {
+        let _ = fs::remove_file(&partial);
+        return Err(format!("下载不完整：清单写 {total} 字节，实际 {got} 字节"));
+    }
+    let mut head = [0u8; 2];
+    let head_ok = fs::File::open(&partial)
+        .and_then(|mut handle| handle.read_exact(&mut head).map(|()| head))
+        .map(|bytes| &bytes == b"MZ")
+        .unwrap_or(false);
+    if !head_ok {
+        let _ = fs::remove_file(&partial);
+        return Err("下载到的不是 Windows 程序（缺少 MZ 头），已丢弃".to_string());
+    }
 
     if !expected.is_empty() {
         progress(Progress::Status("正在校验 SHA-256…".to_string()));
@@ -1140,6 +1172,35 @@ mod tests {
         let raw: RawManifest =
             serde_json::from_str(r#"{ "version": "0.3.0", "notes": "只有说明" }"#).unwrap();
         assert!(Release::from_raw(raw).is_err());
+    }
+
+    #[test]
+    fn github_payload_ignores_the_api_endpoint_in_the_top_level_url() {
+        // releases/latest 的响应里顶层 `url` 指向 API 自己
+        // （`…/releases/471888665`）。照着它下载，写进 exe 的就是这段 JSON。
+        let raw: RawManifest = serde_json::from_str(
+            r#"{
+                 "url": "https://api.github.com/repos/a/b/releases/471888665",
+                 "html_url": "https://github.com/a/b/releases/tag/v0.4.0",
+                 "tag_name": "v0.4.0",
+                 "assets": [
+                   { "name": "rustopen.exe.sha256", "browser_download_url": "https://example.com/a.sha256" },
+                   { "name": "rustopen.exe", "browser_download_url": "https://example.com/a.exe",
+                     "size": 60798464,
+                     "digest": "sha256:164369f7a27754ffb96b8281eac7b34f784a2d639c8aa281109824a8cd7b903a" }
+                 ]
+             }"#,
+        )
+        .unwrap();
+        let release = Release::from_raw(raw).unwrap();
+        assert_eq!(
+            release.url, "https://example.com/a.exe",
+            "必须走 browser_download_url，不能是 API 端点"
+        );
+        assert_eq!(release.size, 60798464);
+        assert_eq!(
+            release.sha256, "164369f7a27754ffb96b8281eac7b34f784a2d639c8aa281109824a8cd7b903a"
+        );
     }
 
     #[test]
