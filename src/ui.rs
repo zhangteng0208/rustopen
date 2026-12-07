@@ -40,8 +40,6 @@ use crate::settings::{CodeTheme, ImageBackdrop, Settings, UiTheme};
 use crate::single_instance::Instance;
 use crate::update;
 
-const ACCENT: u32 = 0xD1441A;
-
 #[derive(Clone, Copy, PartialEq)]
 enum DocKind {
     Code,
@@ -210,6 +208,9 @@ pub struct RustOpenApp {
     font_select: Option<Entity<SelectState<Vec<SharedString>>>>,
     /// 上次同步给下拉的候选快照，避免每帧 set_items。
     font_select_items: Vec<SharedString>,
+    /// 界面字体下拉；候选和上面的字体下拉是同一份系统字体表。
+    ui_font_select: Option<Entity<SelectState<Vec<SharedString>>>>,
+    ui_font_select_items: Vec<SharedString>,
     /// 下拉确认后需要 Window 才能落地的设置变更（apply_theme / sync_editor_options）。
     settings_apply_pending: bool,
     /// 从 settings.font_dir 载入、但不在系统字体表里的家族名。
@@ -233,6 +234,10 @@ pub struct RustOpenApp {
     outline_open: bool,
     pending_close: bool,
     pending_close_tab: Option<usize>,
+    /// 来自菜单「退出」/ Ctrl+Q 的真退出请求。
+    ///
+    /// 窗口关闭按钮只最小化（热键要留着用），只有这里置真才会真的退出。
+    quitting: bool,
     pending_open: Vec<PathBuf>,
     last_autosave: Instant,
     last_external_check: Instant,
@@ -281,7 +286,7 @@ impl RustOpenApp {
     ) -> Self {
         let mut settings = Settings::load();
         settings.sanitize();
-        let mono_fonts = settings.available_mono_fonts();
+        let mono_fonts = settings.available_fonts();
         let preview_open = settings.preview_open;
         let outline_open = settings.outline_open;
         let session = Session::load();
@@ -337,6 +342,8 @@ impl RustOpenApp {
             mono_fonts,
             font_select: None,
             font_select_items: Vec::new(),
+            ui_font_select: None,
+            ui_font_select_items: Vec::new(),
             settings_apply_pending: false,
             extra_fonts: Vec::new(),
             show_settings: false,
@@ -355,6 +362,7 @@ impl RustOpenApp {
             outline_open,
             pending_close: false,
             pending_close_tab: None,
+            quitting: false,
             pending_open: Vec::new(),
             last_autosave: Instant::now(),
             last_external_check: Instant::now(),
@@ -615,9 +623,9 @@ impl RustOpenApp {
         self.refresh_mono_fonts(cx);
     }
 
-    /// 系统等宽字体 + 字体目录里的家族，去重后作为字体选择列表。
+    /// 系统已安装字体 + 字体目录里的家族，去重后作为字体选择列表。
     fn refresh_mono_fonts(&mut self, cx: &mut Context<Self>) {
-        let mut list = self.settings.available_mono_fonts();
+        let mut list = self.settings.available_fonts();
         for family in &self.extra_fonts {
             if !list.iter().any(|f| f.eq_ignore_ascii_case(family)) {
                 list.push(family.clone());
@@ -681,6 +689,63 @@ impl RustOpenApp {
                 .detach();
                 self.font_select = Some(state);
                 self.font_select_items = items;
+            }
+        }
+
+        if std::mem::take(&mut self.settings_apply_pending) {
+            self.update_settings(window, cx);
+        }
+    }
+
+    /// 界面字体下拉：候选与等宽字体同一份系统字体表，只是写到
+    /// `settings.ui_font` 上，直接影响标签、菜单和状态栏。
+    fn sync_ui_font_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items: Vec<SharedString> = self
+            .mono_fonts
+            .iter()
+            .cloned()
+            .map(SharedString::from)
+            .collect();
+        let current = SharedString::from(self.settings.ui_font.clone());
+
+        match self.ui_font_select.clone() {
+            Some(state) => {
+                if self.ui_font_select_items != items {
+                    state.update(cx, |state, cx| {
+                        state.set_items(items.clone(), window, cx);
+                    });
+                    self.ui_font_select_items = items;
+                }
+                if state.read(cx).selected_value() != Some(&current) {
+                    state.update(cx, |state, cx| {
+                        state.set_selected_value(&current, window, cx);
+                    });
+                }
+            }
+            None => {
+                let index = items
+                    .iter()
+                    .position(|font| font == &current)
+                    .map(IndexPath::new);
+                let initial = items.clone();
+                let state =
+                    cx.new(|cx| SelectState::new(initial, index, window, cx).searchable(true));
+                cx.subscribe(
+                    &state,
+                    |app, _, event: &SelectEvent<Vec<SharedString>>, cx| {
+                        if let SelectEvent::Confirm(Some(font)) = event {
+                            let font = font.to_string();
+                            if app.settings.ui_font != font {
+                                app.settings.ui_font = font;
+                                app.settings_apply_pending = true;
+                                cx.notify();
+                            }
+                        }
+                    },
+                )
+                .detach();
+                self.ui_font_select = Some(state);
+                self.ui_font_select_items = items;
             }
         }
 
@@ -753,6 +818,12 @@ impl RustOpenApp {
                 self.pending_open.push(path);
                 changed = true;
             }
+        }
+
+        // 窗口最小化或藏在后台时 GPUI 不出帧，光等 render 里的 drain_pending 会把队列卡住
+        // （关窗留在后台后按热键就是这个场景）。这里主动把窗口唤回来，并就地打开。
+        if !self.pending_open.is_empty() {
+            self.wake_window(cx);
         }
 
         if self.settings.autosave_seconds > 0
@@ -922,7 +993,8 @@ impl RustOpenApp {
     // ---------------------------------------------------------------- 主题
 
     fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dark = self.settings.ui_theme == UiTheme::Dark;
+        let kind = self.settings.ui_theme;
+        let dark = kind.is_dark();
         let mode = if dark {
             ThemeMode::Dark
         } else {
@@ -930,25 +1002,33 @@ impl RustOpenApp {
         };
         Theme::change(mode, Some(window), cx);
 
-        // 先用一套中性灰阶覆盖整块色板，再只把强调色钉在朱红上。
+        // 先用一套中性灰阶覆盖整块色板，再只把强调色钉在一处。
         // 走 `Theme::update` 而不是 `global_mut`，否则 colors / tokens / base
         // 三份拷贝会各走各的（滚动条、画布背景会留在旧配色）。
         Theme::update(cx, |theme| {
-            look::apply(theme, dark);
+            look::apply(theme, kind);
 
             theme.mono_font_family = self.settings.mono_font.clone().into();
             theme.mono_font_size = px(self.settings.mono_size);
             theme.font_family = self.settings.ui_font.clone().into();
             theme.font_size = px(self.settings.ui_size);
 
-            let accent: Hsla = rgb(ACCENT).into();
-            let accent_hover: Hsla = if dark {
-                rgb(0xB93A16).into()
-            } else {
-                rgb(0xB93A14).into()
+            // 强调色：浅色 / 深色是朱红，Claude 换成 Anthropic 的珊瑚，
+            // Apple 换成 Action Blue（按下走 #0055AA，比 focus 蓝 #0071E3 稳住），
+            // DeepSeek 用品牌钴蓝 #4176E6，按下取深两档的 #2C53AB，
+            // SpaceX 没有品牌色，白本身就是强调。
+            let accent: Hsla = rgb(kind.accent()).into();
+            let (hover, active) = match kind {
+                UiTheme::Claude => (0xBC6C50, 0xA9583E),
+                UiTheme::Apple => (0x0071E3, 0x0055AA),
+                UiTheme::DeepSeek => (0x3662C9, 0x2C53AB),
+                UiTheme::SpaceX => (0xD8D8DC, 0xB4B4BA),
+                UiTheme::Dark => (0xB93A16, 0xA3330F),
+                UiTheme::Light => (0xB93A14, 0xA3330F),
             };
-            let accent_active: Hsla = rgb(0xA3330F).into();
-            let on_accent: Hsla = rgb(0xFFFFFF).into();
+            let accent_hover: Hsla = rgb(hover).into();
+            let accent_active: Hsla = rgb(active).into();
+            let on_accent: Hsla = rgb(kind.accent_foreground()).into();
 
             theme.colors.accent = accent;
             theme.colors.accent_foreground = on_accent;
@@ -978,7 +1058,7 @@ impl RustOpenApp {
 
         // 原生标题栏默认永远是浅色，深色主题下会顶上一条白边。
         // GPUI 不管这块，需要自己叫 DWM 打开沉浸式深色。
-        sync_native_chrome(window, dark);
+        sync_native_chrome(window, kind);
     }
 
     fn update_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1681,6 +1761,15 @@ impl RustOpenApp {
     }
 
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // 点窗口的关闭按钮时只收起窗口：全局热键挂在本进程上，进程一退
+        // 「选中文件按快捷键打开」就全失效了。真退出走菜单 / Ctrl+Q。
+        if close_action(self.quitting, self.settings.run_in_background) == CloseAction::Minimize {
+            self.sync_session();
+            let _ = self.session.save();
+            window.minimize_window();
+            crate::logging::info("关闭窗口：保留在后台（全局热键仍可用，退出请用 Ctrl+Q）");
+            return false;
+        }
         let dirty: Vec<usize> = self
             .docs
             .iter()
@@ -1848,7 +1937,7 @@ impl RustOpenApp {
         let Some(editor) = self.docs.get(self.active).and_then(|d| d.editor.clone()) else {
             return;
         };
-        let accent: Hsla = rgb(ACCENT).into();
+        let accent: Hsla = cx.theme().colors.accent;
         let current = if self.find.open {
             self.find.current_range()
         } else {
@@ -2085,6 +2174,21 @@ impl RustOpenApp {
         self.session.prune_missing();
     }
 
+    /// 把窗口从最小化/后台捞回前台，让 render 里的 drain_pending 有机会跑。
+    ///
+    /// 只靠 render 里的 drain_pending 不够：窗口最小化时 gpui 不再出帧，队列会一直躺着，
+    /// 用户就会觉得"按了快捷键没反应"。tick 本身跑在实体更新里，这里只碰窗口、不碰自身状态，
+    /// 免得踩到 gpui 的重入断言。
+    fn wake_window(&mut self, cx: &mut Context<Self>) {
+        let handle = cx
+            .active_window()
+            .or_else(|| cx.windows().into_iter().next());
+        let Some(handle) = handle else { return };
+        let _ = handle.update(cx, |_view, window, _cx| {
+            window.activate_window();
+        });
+    }
+
     fn drain_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pending = std::mem::take(&mut self.pending_open);
         if pending.is_empty() {
@@ -2266,6 +2370,8 @@ impl RustOpenApp {
             }
             (true, false, "q") => {
                 // 菜单里一直写着 Ctrl+Q；这里补上对应分支，否则只有点菜单能退。
+                // 窗口关闭按钮只最小化，所以这里必须先标记「真退出」。
+                self.quitting = true;
                 if self.request_close(window, cx) {
                     window.remove_window();
                 }
@@ -2504,6 +2610,7 @@ impl RustOpenApp {
                     "退出",
                     "Ctrl+Q",
                     |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        app.quitting = true;
                         let _ = app.request_close(window, cx);
                         cx.notify();
                     },
@@ -4195,7 +4302,9 @@ impl RustOpenApp {
             .child(
                 div()
                     .w(px(904.0))
-                    .h(px(624.0))
+                    // 主题一路加到六套、代码配色到八项，外观页越排越长，
+                    // 抬到 720 才不用先滚动就能看见「当前配色速览」。
+                    .h(px(720.0))
                     .max_w_full()
                     .max_h_full()
                     .flex()
@@ -4218,26 +4327,30 @@ impl RustOpenApp {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let s = &self.settings;
-        let dark = s.ui_theme == UiTheme::Dark;
+        let dark = s.ui_theme.is_dark();
         let mut groups: Vec<AnyElement> = Vec::new();
 
         match self.settings_page {
             SettingsPage::Appearance => {
                 let theme_labels: Vec<&'static str> =
                     UiTheme::all().iter().map(|mode| mode.label()).collect();
+                let chosen = UiTheme::all()
+                    .iter()
+                    .position(|mode| *mode == s.ui_theme)
+                    .unwrap_or(0);
                 groups.push(settings_group(
                     &theme,
                     Some("界面主题"),
                     vec![settings_row(
                         &theme,
                         "主题模式",
-                        Some("浅色＝白底朱红，深色＝石墨夜读".into()),
+                        Some(format!("{} · {}", s.ui_theme.label(), s.ui_theme.hint()).into()),
                         segmented(
                             &theme,
                             "ui-theme",
                             entity,
                             &theme_labels,
-                            if dark { 1 } else { 0 },
+                            chosen,
                             |app, index| app.settings.ui_theme = UiTheme::all()[index],
                         ),
                     )],
@@ -4273,34 +4386,51 @@ impl RustOpenApp {
                         .child(palette_chip(&theme, "背景", theme.colors.background))
                         .child(palette_chip(&theme, "文字", theme.colors.foreground))
                         .child(palette_chip(&theme, "边框", theme.colors.border))
-                        .child(palette_chip(&theme, "强调", rgb(ACCENT).into()))
+                        .child(palette_chip(&theme, "强调", theme.colors.accent))
                         .into_any_element()],
                 ));
             }
 
             SettingsPage::Typography => {
-                // 字体候选少则四五个、多则几十上百，逐个点 ‹ › 是折磨：换成可搜索下拉。
+                // 字体候选少则四五个、多则几百个，逐个点 ‹ › 是折磨：换成可搜索下拉。
                 let mono_font = match self.font_select.clone() {
                     Some(state) => Select::new(&state)
                         .small()
                         .w(px(210.0))
-                        .menu_width(px(260.0))
+                        .menu_width(px(300.0))
                         .into_any_element(),
                     None => div()
                         .text_sm()
                         .child(s.mono_font.clone())
                         .into_any_element(),
                 };
+                let ui_font = match self.ui_font_select.clone() {
+                    Some(state) => Select::new(&state)
+                        .small()
+                        .w(px(210.0))
+                        .menu_width(px(300.0))
+                        .into_any_element(),
+                    None => div()
+                        .text_sm()
+                        .child(s.ui_font.clone())
+                        .into_any_element(),
+                };
 
                 groups.push(settings_group(
                     &theme,
-                    Some("等宽字体（代码）"),
+                    Some("字体"),
                     vec![
                         settings_row(
                             &theme,
-                            "字体",
-                            Some(format!("共 {} 个可选，下拉里可直接搜索", self.mono_fonts.len()).into()),
+                            "代码字体",
+                            Some(format!("系统字体共 {} 个，可搜索", self.mono_fonts.len()).into()),
                             mono_font,
+                        ),
+                        settings_row(
+                            &theme,
+                            "界面字体",
+                            Some("标签、菜单、状态栏用的字体".into()),
+                            ui_font,
                         ),
                         settings_row(
                             &theme,
@@ -4674,6 +4804,20 @@ impl RustOpenApp {
                                         })
                                 }),
                         ),
+                        settings_row(
+                            &theme,
+                            "关闭窗口时保留后台",
+                            Some(
+                                "关窗只最小化（热键要继续可用就得留着进程）；彻底退出用 Ctrl+Q"
+                                    .into(),
+                            ),
+                            settings_switch(
+                                "run-in-background",
+                                entity,
+                                s.run_in_background,
+                                |app, on| app.settings.run_in_background = on,
+                            ),
+                        ),
                     ],
                 ));
             }
@@ -4994,9 +5138,10 @@ impl Render for RustOpenApp {
                 }
             }
         }
-        // 等宽字体下拉：候选列表与选中值都来自设置，只在设置面板开着时需要。
+        // 字体下拉：候选列表与选中值都来自设置，只在设置面板开着时需要。
         if self.show_settings {
             self.sync_font_select(window, cx);
+            self.sync_ui_font_select(window, cx);
         }
         // active 可能因关闭标签而越界：先夹住，避免 render 里索引 panic。
         if self.docs.is_empty() {
@@ -5205,7 +5350,7 @@ impl Render for RustOpenApp {
 /// GPUI 只画客户区，标题栏由 DWM 画，默认恒为浅色；深色主题下会顶上一条
 /// 白边，割裂得厉害。`DWMWA_USE_IMMERSIVE_DARK_MODE` 在 Win10 1903+ 可用，
 /// 老系统上调用失败也没有副作用，直接忽略。
-fn sync_native_chrome(window: &mut Window, dark: bool) {
+fn sync_native_chrome(window: &mut Window, kind: UiTheme) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let Ok(handle) = HasWindowHandle::window_handle(&*window) else {
@@ -5216,7 +5361,8 @@ fn sync_native_chrome(window: &mut Window, dark: bool) {
     };
 
     let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
-    let (caption, border, text) = look::window_frame(dark);
+    let (caption, border, text) = look::window_frame(kind);
+    let dark = kind.is_dark();
 
     // DWM 的四个属性都是 4 字节整数；COLORREF 是 0x00BBGGRR，
     // 和别处用的 0xRRGGBB 差一次字节序，必须转。
@@ -5299,7 +5445,7 @@ fn settings_nav_item(
                 .w(px(2.0))
                 .h(px(16.0))
                 .rounded_sm()
-                .when(active, |this| this.bg(rgb(ACCENT))),
+                .when(active, |this| this.bg(theme.colors.accent)),
         )
         .child(
             div()
@@ -5479,7 +5625,8 @@ where
                 .cursor_pointer()
                 .text_xs()
                 .when(is_on, |this| {
-                    this.bg(rgb(ACCENT)).text_color(rgb(0xFFFFFF))
+                    this.bg(theme.colors.accent)
+                        .text_color(theme.colors.accent_foreground)
                 })
                 .when(!is_on, |this| {
                     this.text_color(theme.colors.muted_foreground)
@@ -5530,7 +5677,7 @@ fn settings_choice(
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgb(ACCENT))
+                        .text_color(theme.colors.accent)
                         .child(if selected { "✓" } else { "" }),
                 ),
         )
@@ -5758,6 +5905,23 @@ fn next_untitled_title<'a>(titles: impl Iterator<Item = &'a str>) -> String {
     format!("空白-{}", max + 1)
 }
 
+/// 点关闭按钮时该做什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseAction {
+    /// 真退出进程（菜单「退出」/ Ctrl+Q，或用户关掉了后台常驻）。
+    Quit,
+    /// 只最小化窗口，进程继续跑，全局热键照样有效。
+    Minimize,
+}
+
+fn close_action(quitting: bool, run_in_background: bool) -> CloseAction {
+    if quitting || !run_in_background {
+        CloseAction::Quit
+    } else {
+        CloseAction::Minimize
+    }
+}
+
 #[cfg(test)]
 mod language_tests {
     use super::trailing_letters;
@@ -5783,6 +5947,18 @@ mod language_tests {
         assert_eq!(next_untitled_title(["空白-1", "空白-3"].into_iter()), "空白-4");
         // 兼容旧版本留下的名字。
         assert_eq!(next_untitled_title(["未命名-1"].into_iter()), "空白-2");
+    }
+
+    #[test]
+    fn closing_the_window_only_minimizes() {
+        use super::{CloseAction, close_action};
+        // 默认设置：点关闭按钮只收起，热键继续活着。
+        assert_eq!(close_action(false, true), CloseAction::Minimize);
+        // 菜单「退出」/ Ctrl+Q 才是真退出。
+        assert_eq!(close_action(true, true), CloseAction::Quit);
+        // 用户明确关掉后台常驻，就照旧关窗即退。
+        assert_eq!(close_action(false, false), CloseAction::Quit);
+        assert_eq!(close_action(true, false), CloseAction::Quit);
     }
 }
 

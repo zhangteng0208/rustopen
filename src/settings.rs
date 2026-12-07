@@ -15,6 +15,16 @@ pub enum UiTheme {
     Light,
     /// Graphite surfaces with the same accent.
     Dark,
+    /// Claude：奶油纸底 + 珊瑚强调 + 暖墨文字，取自 Anthropic 的品牌色板。
+    Claude,
+    /// Apple：纯白纸面 + parchment 侧栏 + 单一 Action Blue，取自 Apple 的设计语言。
+    Apple,
+    /// SpaceX：纯黑画布 + 白字 + hairline，全系统没有第二支强调色。
+    #[serde(rename = "spacex", alias = "space-x")]
+    SpaceX,
+    /// DeepSeek：论文纸底色 + 磨砂蓝面板，钴蓝只出现在该出现的地方。
+    #[serde(rename = "deepseek", alias = "deep-seek")]
+    DeepSeek,
 }
 
 impl Default for UiTheme {
@@ -29,11 +39,61 @@ impl UiTheme {
         match self {
             UiTheme::Light => "浅色",
             UiTheme::Dark => "深色",
+            UiTheme::Claude => "Claude",
+            UiTheme::Apple => "Apple",
+            UiTheme::SpaceX => "SpaceX",
+            UiTheme::DeepSeek => "DeepSeek",
+        }
+    }
+
+    /// 一到两句话说明这套配色，选谁就看这段。
+    pub fn hint(self) -> &'static str {
+        match self {
+            UiTheme::Light => "白底 + 朱红强调，最接近系统默认应用",
+            UiTheme::Dark => "石墨底 + 朱红强调，夜里不刺眼",
+            UiTheme::Claude => "奶油纸底 + 珊瑚强调，像一页稿纸",
+            UiTheme::Apple => "纯白纸面 + 单一 Action Blue，像官网产品页",
+            UiTheme::SpaceX => "纯黑画布 + 白字，只有明度没有色相",
+            UiTheme::DeepSeek => "雾蓝面板 + 钴蓝强调，安静的实验室前台",
+        }
+    }
+
+    /// 原生标题栏、滚动条等系统元素是否按深色处理。
+    pub fn is_dark(self) -> bool {
+        matches!(self, UiTheme::Dark | UiTheme::SpaceX)
+    }
+
+    /// 强调色的 RGB。Claude 用 Anthropic 珊瑚 #CC785C，Apple 用 Action Blue #0066CC，
+    /// DeepSeek 用品牌钴蓝 #4176E6（官网上只供发送键与激活的 chip 使用，这里同样克制），
+    /// SpaceX 没有品牌色，直接拿白当强调（配黑字，见 `accent_foreground`）。
+    pub fn accent(self) -> u32 {
+        match self {
+            UiTheme::Claude => 0xCC785C,
+            UiTheme::Apple => 0x0066CC,
+            UiTheme::DeepSeek => 0x4176E6,
+            UiTheme::SpaceX => 0xFFFFFF,
+            _ => 0xD1441A,
+        }
+    }
+
+    /// 压在强调色上面的前景色。多数主题强调色是深色，用白字；
+    /// SpaceX 的强调是纯白，必须换黑字，否则白底白字。
+    pub fn accent_foreground(self) -> u32 {
+        match self {
+            UiTheme::SpaceX => 0x000000,
+            _ => 0xFFFFFF,
         }
     }
 
     pub fn all() -> &'static [UiTheme] {
-        &[UiTheme::Light, UiTheme::Dark]
+        &[
+            UiTheme::Light,
+            UiTheme::Dark,
+            UiTheme::Claude,
+            UiTheme::Apple,
+            UiTheme::SpaceX,
+            UiTheme::DeepSeek,
+        ]
     }
 }
 
@@ -44,6 +104,16 @@ pub enum CodeTheme {
     /// 旧设置里可能还留着 `contrast`，按暖白读回来，免得整份配置被判定损坏。
     #[serde(alias = "contrast")]
     Warm,
+    /// Claude：奶油画布 + 珊瑚关键字，跟着 Anthropic 品牌色板走。
+    Claude,
+    /// Apple：纯白画布 + Action Blue 关键字，只用蓝色与灰阶。
+    Apple,
+    /// SpaceX：纯黑画布 + 白字，只有明度层次，没有色相。
+    #[serde(rename = "spacex", alias = "space-x")]
+    SpaceX,
+    /// DeepSeek：白纸画布 + 钴蓝关键字，跟着官网那套蓝走。
+    #[serde(rename = "deepseek", alias = "deep-seek")]
+    DeepSeek,
     Solarized,
     GitHub,
     /// Dracula：自带深色画布，浅色界面下也保持原样。
@@ -60,6 +130,10 @@ impl CodeTheme {
     pub fn label(self) -> &'static str {
         match self {
             CodeTheme::Warm => "暖白（默认）",
+            CodeTheme::Claude => "Claude",
+            CodeTheme::Apple => "Apple",
+            CodeTheme::SpaceX => "SpaceX",
+            CodeTheme::DeepSeek => "DeepSeek",
             CodeTheme::Solarized => "Solarized Light",
             CodeTheme::GitHub => "GitHub Light",
             CodeTheme::Dracula => "Dracula",
@@ -69,6 +143,10 @@ impl CodeTheme {
     pub fn all() -> &'static [CodeTheme] {
         &[
             CodeTheme::Warm,
+            CodeTheme::Claude,
+            CodeTheme::Apple,
+            CodeTheme::SpaceX,
+            CodeTheme::DeepSeek,
             CodeTheme::Solarized,
             CodeTheme::GitHub,
             CodeTheme::Dracula,
@@ -146,6 +224,12 @@ pub struct Settings {
     pub last_dir: String,
     /// 全局热键，例如 "ctrl+alt+r"；空串表示不注册。
     pub hotkey: String,
+    /// 点窗口关闭按钮时只最小化、保留在后台。
+    ///
+    /// 全局热键由本进程注册（`RegisterHotKey`），进程一退热键就消失；
+    /// 关窗即退出会让「选中文件按热键打开」在没有窗口时全部失效，
+    /// 所以默认开启。真正的退出走菜单「退出」/ Ctrl+Q。
+    pub run_in_background: bool,
     /// 额外字体目录：启动时把目录里的 .ttf/.otf 交给 GPUI 字体库，
     /// 用于那些没有装进系统的字体（例如 Maple Mono NF CN）。
     pub font_dir: String,
@@ -179,6 +263,7 @@ impl Default for Settings {
             auto_reload: true,
             last_dir: String::new(),
             hotkey: String::new(),
+            run_in_background: true,
             font_dir: String::new(),
             update_source: String::new(),
             update_on_start: false,
@@ -365,47 +450,49 @@ impl Settings {
         self.update_skipped = self.update_skipped.trim().to_string();
     }
 
-    /// Monospace families installed on this machine, always including the
-    /// configured one so the picker never shows a blank row.
-    ///
-    /// Listing every installed family was a mistake: the registry reports
-    /// "Arial Bold", "Arial Bold Italic" and friends, which are useless for
-    /// code. We keep the curated [`MONO_FONT_CHOICES`] first, then any other
-    /// family whose name looks monospaced, and drop style variants.
-    pub fn available_mono_fonts(&self) -> Vec<String> {
-        let installed = sysfont::installed_families();
-        let lookup = |name: &str| {
-            installed
-                .iter()
-                .find(|f| f.eq_ignore_ascii_case(name))
-                .cloned()
-        };
-
+    /// 系统里装着的每一个字体家族（中文系统上就是「微软雅黑」这类名字本身），
+    /// 等宽与常见编程字体排在最前，其余按字母序 —— 设置页的字体下拉就用它。
+    pub fn available_fonts(&self) -> Vec<String> {
+        let faces = sysfont::installed();
         let mut out: Vec<String> = Vec::new();
-        let push = |name: String, out: &mut Vec<String>| {
-            if !out.iter().any(|f| f.eq_ignore_ascii_case(&name)) {
-                out.push(name);
+        let push = |name: &str, out: &mut Vec<String>| {
+            let name = name.trim();
+            if !name.is_empty() && !out.iter().any(|f| f.eq_ignore_ascii_case(name)) {
+                out.push(name.to_string());
             }
         };
 
+        // 已知编程字体先按固定顺序出现，再补其它等宽字体。
         for name in MONO_FONT_CHOICES {
-            if let Some(found) = lookup(name) {
-                push(found, &mut out);
+            if let Some(face) = faces.iter().find(|f| f.family.eq_ignore_ascii_case(name)) {
+                push(&face.family, &mut out);
             }
         }
-
-        let mut extra: Vec<String> = installed
+        let mut monospaced: Vec<&str> = faces
             .iter()
-            .filter(|f| looks_monospaced(f))
-            .filter(|f| !has_style_variant(f))
-            .cloned()
+            .filter(|face| face.monospaced)
+            .map(|face| face.family.as_str())
+            .filter(|family| !MONO_FONT_CHOICES.iter().any(|n| n.eq_ignore_ascii_case(family)))
             .collect();
-        extra.sort_by_key(|f| f.to_lowercase());
-        for family in extra {
+        monospaced.sort_by_key(|f| f.to_lowercase());
+        for family in monospaced {
             push(family, &mut out);
         }
 
-        push(self.mono_font.clone(), &mut out);
+        let mut rest: Vec<&str> = faces
+            .iter()
+            .filter(|face| !face.monospaced)
+            .map(|face| face.family.as_str())
+            .filter(|family| !has_style_variant(family))
+            .collect();
+        rest.sort_by_key(|f| f.to_lowercase());
+        for family in rest {
+            push(family, &mut out);
+        }
+
+        // 配置文件里手写的字体名、以及当前选择，永远要能在下拉里找到。
+        push(&self.mono_font.clone(), &mut out);
+        push(&self.ui_font.clone(), &mut out);
         out
     }
 }
@@ -415,32 +502,122 @@ impl Settings {
 pub mod sysfont {
     use std::sync::OnceLock;
 
-    static FAMILIES: OnceLock<Vec<String>> = OnceLock::new();
+    /// One installed font family, as Windows itself reports it.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Face {
+        pub family: String,
+        /// `true` when every glyph has the same advance width.
+        pub monospaced: bool,
+    }
 
-    pub fn installed_families() -> Vec<String> {
-        FAMILIES.get_or_init(read_families).clone()
+    static FACES: OnceLock<Vec<Face>> = OnceLock::new();
+
+    /// Every family installed for this user, in the order Windows hands them
+    /// over. Style variants ("Arial Bold") are already collapsed by GDI, which
+    /// reports one entry per family and puts the style in a separate field.
+    pub fn installed() -> Vec<Face> {
+        FACES.get_or_init(read_faces).clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn installed_monospaced() -> Vec<String> {
+        installed()
+            .into_iter()
+            .filter(|face| face.monospaced)
+            .map(|face| face.family)
+            .collect()
     }
 
     #[cfg(windows)]
-    fn read_families() -> Vec<String> {
-        // 注册表是最便宜的来源，不需要额外 crate。两个 hive 都要查：
-        // Windows 10 1809 起「为当前用户安装」的字体会写进 HKCU，
-        // 只查 HKLM 会让 JetBrains Mono / Cascadia 这类常见选择凭空消失。
-        let mut names: Vec<String> = Vec::new();
+    fn read_faces() -> Vec<Face> {
+        use windows::Win32::Foundation::LPARAM;
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, DEFAULT_CHARSET, DeleteDC, EnumFontFamiliesExW, LOGFONTW, TEXTMETRICW,
+        };
+
+        // GDI 回调拿到的家族名是 Unicode 的（中文系统上就是「微软雅黑」这类
+        // 本地化名），顺带还能从 TEXTMETRICW 里看出是不是等宽 —— 比读注册表
+        // 再猜名字靠谱得多：`reg query` 的输出是 OEM 代码页，中文家族名会
+        // 被解成乱码。
+        unsafe extern "system" fn collect(
+            logfont: *const LOGFONTW,
+            metric: *const TEXTMETRICW,
+            font_type: u32,
+            lparam: LPARAM,
+        ) -> i32 {
+            let faces = unsafe { &mut *(lparam.0 as *mut Vec<Face>) };
+            // 0x0004 = TRUETYPE_FONTTYPE（OpenType/CFF 也走这一档）。只保留它，
+            // System / Terminal / Fixedsys 这些点阵字体，以及 Modern / Roman /
+            // Script 这类老式矢量字体，都不支持 Unicode，不该出现在选择器里。
+            if font_type & 0x0004 == 0 {
+                return 1;
+            }
+            let name = unsafe { &(*logfont).lfFaceName };
+            let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+            let family = String::from_utf16_lossy(&name[..len]).trim().to_string();
+            // 带 @ 前缀的是竖排版本的别名，同一个字体而已。
+            if family.is_empty() || family.starts_with('@') {
+                return 1;
+            }
+            // TMPF_FIXED_PITCH（0x01）的名字是反的：置位表示**不是**等宽。
+            let monospaced = unsafe { (*metric).tmPitchAndFamily.0 } & 0x01 == 0;
+            if !faces
+                .iter()
+                .any(|f: &Face| f.family.eq_ignore_ascii_case(&family))
+            {
+                faces.push(Face { family, monospaced });
+            }
+            1 // 继续枚举
+        }
+
+        let mut faces: Vec<Face> = Vec::new();
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            if hdc.is_invalid() {
+                return registry_faces();
+            }
+            let mut logfont = LOGFONTW::default();
+            logfont.lfCharSet = DEFAULT_CHARSET;
+            let _: i32 = EnumFontFamiliesExW(
+                hdc,
+                &logfont,
+                Some(collect),
+                LPARAM(&mut faces as *mut Vec<Face> as isize),
+                0,
+            );
+            let _ = DeleteDC(hdc);
+        }
+        if faces.is_empty() {
+            registry_faces()
+        } else {
+            faces
+        }
+    }
+
+    /// Fallback for the rare machine where GDI enumeration comes back empty.
+    /// 注册表数值名里的中文在管道下是 OEM 代码页，这里只用 ASCII 家族名，
+    /// 中文字体留给 GDI 那条主路径。
+    #[cfg(windows)]
+    fn registry_faces() -> Vec<Face> {
+        let mut faces: Vec<Face> = Vec::new();
         for key in [
             r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
             r"HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
         ] {
             for family in query_family_names(key) {
-                if !names.iter().any(|n| n.eq_ignore_ascii_case(&family)) {
-                    names.push(family);
+                if !faces
+                    .iter()
+                    .any(|face: &Face| face.family.eq_ignore_ascii_case(&family))
+                {
+                    let monospaced = super::looks_monospaced(&family);
+                    faces.push(Face { family, monospaced });
                 }
             }
         }
-        if names.is_empty() {
-            fallback()
+        if faces.is_empty() {
+            Face::fallback()
         } else {
-            names
+            faces
         }
     }
 
@@ -478,16 +655,27 @@ pub mod sysfont {
     }
 
     #[cfg(not(windows))]
-    fn read_families() -> Vec<String> {
-        fallback()
+    fn read_faces() -> Vec<Face> {
+        Face::fallback()
     }
 
-    fn fallback() -> Vec<String> {
-        vec![
-            "Consolas".to_string(),
-            "Courier New".to_string(),
-            "Segoe UI".to_string(),
-        ]
+    impl Face {
+        fn fallback() -> Vec<Face> {
+            vec![
+                Face {
+                    family: "Consolas".to_string(),
+                    monospaced: true,
+                },
+                Face {
+                    family: "Courier New".to_string(),
+                    monospaced: true,
+                },
+                Face {
+                    family: "Segoe UI".to_string(),
+                    monospaced: false,
+                },
+            ]
+        }
     }
 
     trait NoWindow {
@@ -549,8 +737,100 @@ mod tests {
         let labels: Vec<_> = CodeTheme::all().iter().map(|t| t.label()).collect();
         assert_eq!(
             labels,
-            vec!["暖白（默认）", "Solarized Light", "GitHub Light", "Dracula"]
+            vec![
+                "暖白（默认）",
+                "Claude",
+                "Apple",
+                "SpaceX",
+                "DeepSeek",
+                "Solarized Light",
+                "GitHub Light",
+                "Dracula"
+            ]
         );
+    }
+
+    #[test]
+    fn apple_theme_is_selectable_and_round_trips() {
+        // 新主题必须能被写进 JSON、再读回来，否则重启后会被打回浅色。
+        let s: Settings = serde_json::from_str(r#"{"ui_theme":"apple","code_theme":"apple"}"#)
+            .expect("apple 必须是合法取值");
+        assert_eq!(s.ui_theme, UiTheme::Apple);
+        assert_eq!(s.code_theme, CodeTheme::Apple);
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.ui_theme, UiTheme::Apple);
+        assert_eq!(back.code_theme, CodeTheme::Apple);
+    }
+
+    #[test]
+    fn claude_theme_is_selectable_and_round_trips() {
+        // 新主题必须能被写进 JSON、再读回来，否则重启后会被打回浅色。
+        let s: Settings = serde_json::from_str(r#"{"ui_theme":"claude","code_theme":"claude"}"#)
+            .expect("claude 必须是合法取值");
+        assert_eq!(s.ui_theme, UiTheme::Claude);
+        assert_eq!(s.code_theme, CodeTheme::Claude);
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.ui_theme, UiTheme::Claude);
+        assert_eq!(back.code_theme, CodeTheme::Claude);
+    }
+
+    #[test]
+    fn spacex_theme_is_selectable_and_round_trips() {
+        // 存的是 "spacex"；老的 kebab 拼法 "space-x" 也得读得回来。
+        for json in [
+            r#"{"ui_theme":"spacex","code_theme":"spacex"}"#,
+            r#"{"ui_theme":"space-x","code_theme":"space-x"}"#,
+        ] {
+            let s: Settings = serde_json::from_str(json).expect(json);
+            assert_eq!(s.ui_theme, UiTheme::SpaceX);
+            assert_eq!(s.code_theme, CodeTheme::SpaceX);
+            let text = serde_json::to_string(&s).unwrap();
+            assert!(text.contains("\"spacex\""), "存盘用 spacex：{text}");
+            let back: Settings = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.ui_theme, UiTheme::SpaceX);
+            assert_eq!(back.code_theme, CodeTheme::SpaceX);
+        }
+    }
+
+    #[test]
+    fn deepseek_theme_is_selectable_and_round_trips() {
+        let s: Settings = serde_json::from_str(r#"{"ui_theme":"deepseek","code_theme":"deepseek"}"#)
+            .expect("deepseek 必须是合法取值");
+        assert_eq!(s.ui_theme, UiTheme::DeepSeek);
+        assert_eq!(s.code_theme, CodeTheme::DeepSeek);
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(text.contains("\"deepseek\""), "存盘用 deepseek：{text}");
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.ui_theme, UiTheme::DeepSeek);
+        assert_eq!(back.code_theme, CodeTheme::DeepSeek);
+    }
+
+    #[test]
+    fn every_ui_theme_has_a_label_and_a_hint() {
+        for theme in UiTheme::all() {
+            assert!(!theme.label().is_empty());
+            assert!(!theme.hint().is_empty());
+        }
+        // 深色处理的主题：深色与 SpaceX；两者的标题栏都得走深色，不能错配。
+        assert!(UiTheme::Dark.is_dark());
+        assert!(UiTheme::SpaceX.is_dark());
+        assert!(!UiTheme::Light.is_dark());
+        assert!(!UiTheme::Claude.is_dark());
+        assert!(!UiTheme::Apple.is_dark());
+        assert!(!UiTheme::DeepSeek.is_dark());
+        // 强调色：Claude 是珊瑚，Apple 是 Action Blue，DeepSeek 是钴蓝，
+        // SpaceX 是白，其余是朱红。
+        assert_eq!(UiTheme::Claude.accent(), 0xCC785C);
+        assert_eq!(UiTheme::Apple.accent(), 0x0066CC);
+        assert_eq!(UiTheme::DeepSeek.accent(), 0x4176E6);
+        assert_eq!(UiTheme::SpaceX.accent(), 0xFFFFFF);
+        assert_eq!(UiTheme::Light.accent(), 0xD1441A);
+        assert_eq!(UiTheme::Dark.accent(), 0xD1441A);
+        // 白强调必须配黑字，否则选中块白底白字。
+        assert_eq!(UiTheme::SpaceX.accent_foreground(), 0x000000);
+        assert_eq!(UiTheme::Apple.accent_foreground(), 0xFFFFFF);
     }
 
     #[test]
@@ -594,10 +874,74 @@ mod tests {
     fn configured_font_stays_selectable() {
         let s = Settings {
             mono_font: "My Private Mono".to_string(),
+            ui_font: "My Private UI".to_string(),
             ..Settings::default()
         };
-        let fonts = s.available_mono_fonts();
+        let fonts = s.available_fonts();
         assert!(fonts.iter().any(|f| f == "My Private Mono"));
+        assert!(fonts.iter().any(|f| f == "My Private UI"));
+    }
+
+    #[test]
+    fn installed_fonts_come_from_the_system() {
+        let faces = sysfont::installed();
+        assert!(!faces.is_empty(), "至少要拿到回退列表");
+        assert!(
+            faces.iter().any(|face| face.monospaced),
+            "系统里应该至少有一个等宽字体：{:?}",
+            faces.iter().map(|f| &f.family).collect::<Vec<_>>()
+        );
+        println!("读到 {} 个字体家族", faces.len());
+        for face in faces.iter().take(8) {
+            println!("  {} (等宽={})", face.family, face.monospaced);
+        }
+        // 中文系统的字体必须按名字原样出现（注册表路径会把它解成乱码）。
+        let cjk: Vec<&String> = faces
+            .iter()
+            .map(|face| &face.family)
+            .filter(|family| family.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)))
+            .collect();
+        println!("中文家族 {} 个：{:?}", cjk.len(), cjk);
+        assert!(
+            faces.iter().all(|face| !face.family.contains('\u{fffd}')),
+            "字体名里不该出现替换字符（编码解错了）"
+        );
+    }
+
+    #[test]
+    fn available_fonts_lists_every_installed_family_once() {
+        let s = Settings::default();
+        let fonts = s.available_fonts();
+        assert!(fonts.len() > 3, "应该读到整张系统字体表，实际只有 {fonts:?}");
+        let unique: std::collections::HashSet<_> =
+            fonts.iter().map(|f| f.to_lowercase()).collect();
+        assert_eq!(unique.len(), fonts.len(), "候选里不能有重复家族");
+        // 当前选择永远在列表里，否则下拉会显示空白。
+        assert!(fonts.iter().any(|f| f == &s.mono_font));
+        assert!(fonts.iter().any(|f| f == &s.ui_font));
+    }
+
+    #[test]
+    fn every_cjk_family_reaches_the_picker() {
+        let faces = sysfont::installed();
+        let cjk: Vec<String> = faces
+            .iter()
+            .map(|face| face.family.clone())
+            .filter(|family| family.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)))
+            .collect();
+        if cjk.is_empty() {
+            return; // 非中文系统，没什么可查的
+        }
+        let picked = Settings::default().available_fonts();
+        let missing: Vec<&String> = cjk
+            .iter()
+            .filter(|family| !picked.iter().any(|name| name == *family))
+            .collect();
+        // 「微软雅黑 Light」这类样式变体本来就会被合并掉，其余必须都能选。
+        assert!(
+            missing.iter().all(|family| has_style_variant(family)),
+            "这些中文字体没进下拉：{missing:?}"
+        );
     }
 }
 

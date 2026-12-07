@@ -1,6 +1,6 @@
 [package]
 name = "rustopen"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 description = "RustOpen - open any everyday text, code, config or Markdown file in one fast native Windows window"
 license = "MIT"
@@ -62,6 +62,8 @@ windows = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Accessibility", "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    # 设置页的字体列表：GDI 枚举系统已安装字体（含中文家族名与等宽标志）
+    "Win32_Graphics_Gdi",
 ] }
 
 [build-dependencies]
