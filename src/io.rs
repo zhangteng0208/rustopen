@@ -5,7 +5,7 @@
 //! 这里把编码记住、把换行记住，保存时按原样写回。
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -277,6 +277,49 @@ pub fn looks_binary(bytes: &[u8]) -> bool {
     nul * 100 > sample.len() * 2
 }
 
+/// 已知是二进制容器、用文本方式打开必然乱码的扩展名，返回给用户看的说明。
+///
+/// 只列用户容易误点的那些：PDF 与图片各有专门的预览通道，不在这里。
+pub fn binary_kind(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "xlsx" | "xlsm" | "xlsb" => "Excel 工作簿",
+        "xls" => "旧版 Excel 工作簿",
+        "docx" | "docm" => "Word 文档",
+        "doc" => "旧版 Word 文档",
+        "pptx" | "pptm" => "PowerPoint 演示文稿",
+        "ppt" => "旧版 PowerPoint 演示文稿",
+        "zip" | "7z" | "rar" | "gz" | "bz2" | "xz" | "tar" => "压缩包",
+        "exe" | "dll" | "msi" | "sys" | "so" | "dylib" => "可执行文件",
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "flv" => "视频文件",
+        "mp3" | "flac" | "wav" | "m4a" | "ogg" | "aac" => "音频文件",
+        "psd" | "ai" | "sketch" | "fig" | "blend" => "设计文件",
+        "ttf" | "otf" | "woff" | "woff2" => "字体文件",
+        "db" | "sqlite" | "sqlite3" | "mdb" => "数据库文件",
+        "class" | "jar" | "o" | "obj" | "lib" | "pdb" | "pak" | "iso" | "bin" | "dat" => "二进制文件",
+        _ => return None,
+    })
+}
+
+/// 打开前的判断：这个文件能不能当文本看。
+///
+/// 先看扩展名（不读盘），再抽头 8KB 看 NUL 密度；带 UTF-16 BOM 的按文本放行。
+/// 返回 `Some(说明)` 表示「用文本打开只会看到乱码」，调用方应该先问用户。
+pub fn binary_note(path: &Path) -> Option<String> {
+    if let Some(kind) = binary_kind(path) {
+        return Some(kind.to_string());
+    }
+    let mut buf = [0u8; 8192];
+    let read = fs::File::open(path).ok()?.read(&mut buf).ok()?;
+    let head = &buf[..read];
+    let utf16 = head.len() >= 2
+        && ((head[0] == 0xFF && head[1] == 0xFE) || (head[0] == 0xFE && head[1] == 0xFF));
+    if !utf16 && looks_binary(head) {
+        return Some("二进制数据".to_string());
+    }
+    None
+}
+
 /// 读取文本文件：先看大小，再解码。
 pub fn read_text(path: &Path) -> io::Result<DecodedText> {
     let meta = fs::metadata(path)?;
@@ -524,6 +567,43 @@ mod tests {
         bytes.extend_from_slice(b"abc");
         assert!(looks_binary(&bytes));
         assert!(!looks_binary(b"plain text\n"));
+    }
+
+    #[test]
+    fn office_documents_are_named_before_opening() {
+        assert_eq!(binary_kind(Path::new("报表.xlsx")), Some("Excel 工作簿"));
+        assert_eq!(binary_kind(Path::new("a.DOCX")), Some("Word 文档"));
+        assert_eq!(binary_kind(Path::new("slides.pptx")), Some("PowerPoint 演示文稿"));
+        assert_eq!(binary_kind(Path::new("pack.zip")), Some("压缩包"));
+        assert_eq!(binary_kind(Path::new("app.exe")), Some("可执行文件"));
+        assert_eq!(binary_kind(Path::new("src/main.rs")), None);
+        assert_eq!(binary_kind(Path::new("notes.md")), None);
+    }
+
+    #[test]
+    fn plain_text_and_utf16_files_are_not_flagged() {
+        let dir = std::env::temp_dir().join("rustopen-binary-note-test");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let text = dir.join("a.txt");
+        std::fs::write(&text, b"hello\nworld\n").unwrap();
+        assert_eq!(binary_note(&text), None);
+
+        // UTF-16 的 NUL 密度很高，但它还是文本，不该拦。
+        let utf16 = dir.join("b.txt");
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "hi".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&utf16, &bytes).unwrap();
+        assert_eq!(binary_note(&utf16), None);
+
+        // 没有可辨识扩展名、但里面全是 NUL 的，按二进制处理。
+        let blob = dir.join("c.unknown");
+        std::fs::write(&blob, vec![0u8; 256]).unwrap();
+        assert_eq!(binary_note(&blob).as_deref(), Some("二进制数据"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

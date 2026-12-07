@@ -239,6 +239,10 @@ pub struct RustOpenApp {
     /// 窗口关闭按钮只最小化（热键要留着用），只有这里置真才会真的退出。
     quitting: bool,
     pending_open: Vec<PathBuf>,
+    /// 打开二进制文件前的确认：(路径, 类型说明)。点了「仍然打开」才真的读盘。
+    pending_binary: Option<(PathBuf, String)>,
+    /// 「仍然打开」放行的一次性标记，避免重入时又问一遍。
+    binary_bypass: Option<PathBuf>,
     last_autosave: Instant,
     last_external_check: Instant,
     /// 左侧目录树；Some 时才显示。
@@ -254,6 +258,8 @@ pub struct RustOpenApp {
     viewport_h: f32,
     /// 正在等待结果的文件对话框（后台线程 + 通道）。
     dialog: Option<(DialogKind, std::sync::mpsc::Receiver<Option<PathBuf>>)>,
+    /// 本窗口的原生句柄，render 时记录；系统对话框用它做 owner，才不会开到窗口后面。
+    hwnd: isize,
     /// 对话框 / 后台任务产生、需要在 render（有 Window）里执行的动作。
     pending_actions: Vec<PendingAction>,
     /// 全局热键：在资源管理器里选中文件后按组合键直接打开。
@@ -364,6 +370,8 @@ impl RustOpenApp {
             pending_close_tab: None,
             quitting: false,
             pending_open: Vec::new(),
+            pending_binary: None,
+            binary_bypass: None,
             last_autosave: Instant::now(),
             last_external_check: Instant::now(),
             folder: None,
@@ -372,6 +380,7 @@ impl RustOpenApp {
             viewport_w: 0.0,
             viewport_h: 0.0,
             dialog: None,
+            hwnd: 0,
             pending_actions: Vec::new(),
             hotkey,
             hotkey_tx,
@@ -1368,6 +1377,16 @@ impl RustOpenApp {
             return;
         }
 
+        // 二进制文件（xlsx/docx/pptx/压缩包/可执行文件…）读成文本只会是乱码，
+        // 先问一句再决定；用户点过「仍然打开」就用一次性标记放行。
+        if self.binary_bypass.as_deref() != Some(path) {
+            if let Some(note) = io::binary_note(path) {
+                self.pending_binary = Some((path.to_path_buf(), note));
+                cx.notify();
+                return;
+            }
+        }
+
         let decoded = match io::read_text(path) {
             Ok(text) => text,
             Err(err) => {
@@ -1443,7 +1462,11 @@ impl RustOpenApp {
             .unwrap_or_else(|| path.display().to_string());
         let mut note = format!("已打开 {name}");
         if read_only {
-            note.push_str("（编码无法无损还原，已按只读打开）");
+            note.push_str(if binary {
+                "（二进制文件，已按只读打开，内容是乱码）"
+            } else {
+                "（编码无法无损还原，已按只读打开）"
+            });
         }
         self.notify_message(note, cx);
     }
@@ -1554,19 +1577,30 @@ impl RustOpenApp {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        crate::logging::info(&format!("打开系统对话框：{:?}", kind));
+        let parent = ParentHwnd(self.hwnd);
         std::thread::spawn(move || {
-            let mut dialog = rfd::FileDialog::new();
-            if let Some(dir) = start_dir.filter(|dir| dir.is_dir()) {
-                dialog = dialog.set_directory(dir);
-            }
-            if let Some(name) = file_name {
-                dialog = dialog.set_file_name(name);
-            }
-            let picked = match kind {
-                DialogKind::OpenFolder | DialogKind::FontDir => dialog.pick_folder(),
-                DialogKind::OpenFile => dialog.pick_file(),
-                DialogKind::SaveAs(_) => dialog.save_file(),
-            };
+            let picked = with_sta(move || {
+                let mut dialog = rfd::FileDialog::new();
+                if parent.0 != 0 {
+                    dialog = dialog.set_parent(&parent);
+                }
+                if let Some(dir) = start_dir.filter(|dir| dir.is_dir()) {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(name) = file_name {
+                    dialog = dialog.set_file_name(name);
+                }
+                match kind {
+                    DialogKind::OpenFolder | DialogKind::FontDir => dialog.pick_folder(),
+                    DialogKind::OpenFile => dialog.pick_file(),
+                    DialogKind::SaveAs(_) => dialog.save_file(),
+                }
+            });
+            crate::logging::info(&format!(
+                "系统对话框返回：{:?}",
+                picked.as_ref().map(|p| p.display().to_string())
+            ));
             let _ = tx.send(picked);
         });
         self.dialog = Some((kind, rx));
@@ -2377,7 +2411,10 @@ impl RustOpenApp {
                 }
             }
             (false, false, "escape") => {
-                if self.encoding_menu {
+                if self.pending_binary.is_some() {
+                    self.pending_binary = None;
+                    cx.notify();
+                } else if self.encoding_menu {
                     self.encoding_menu = false;
                     cx.notify();
                 } else if self.pending_close {
@@ -2565,6 +2602,15 @@ impl RustOpenApp {
                     "打开文件…",
                     "Ctrl+O",
                     |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| app.choose_open(cx),
+                ));
+                items.push(Self::menu_item(
+                    &theme,
+                    entity,
+                    "menu-open-folder",
+                    IconName::FolderPlus,
+                    "打开文件夹…",
+                    "",
+                    |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| app.choose_folder(cx),
                 ));
                 items.push(Self::menu_sep(&theme));
                 items.push(Self::menu_item(
@@ -2766,16 +2812,6 @@ impl RustOpenApp {
                         app.rebuild_outline(cx);
                     },
                 ));
-                items.push(Self::menu_sep(&theme));
-                items.push(Self::menu_item(
-                    &theme,
-                    entity,
-                    "menu-open-folder",
-                    IconName::FolderPlus,
-                    "打开文件夹…",
-                    "",
-                    |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| app.choose_folder(cx),
-                ));
                 if self.folder.is_some() {
                     items.push(Self::menu_item(
                         &theme,
@@ -2843,19 +2879,6 @@ impl RustOpenApp {
                         },
                     ));
                 }
-                items.push(Self::menu_sep(&theme));
-                items.push(Self::menu_item(
-                    &theme,
-                    entity,
-                    "menu-settings",
-                    IconName::Settings,
-                    "设置…",
-                    "Ctrl+,",
-                    |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
-                        app.show_settings = true;
-                        cx.notify();
-                    },
-                ));
                 96.0
             }
         };
@@ -2907,7 +2930,8 @@ impl RustOpenApp {
             .text_sm()
             .text_color(theme.colors.foreground)
             .hover(|style| style.bg(theme.colors.list_hover))
-            .on_click(move |_, window, cx| {
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                crate::logging::info(&format!("菜单点击：{id}"));
                 entity.update(cx, |app, cx| {
                     app.menu = None;
                     handler(app, window, cx);
@@ -2951,7 +2975,7 @@ impl RustOpenApp {
     {
         let entity = entity.clone();
         div()
-            .id(id)
+            .id(id.clone())
             .flex()
             .items_center()
             .gap_2()
@@ -2962,7 +2986,8 @@ impl RustOpenApp {
             .text_sm()
             .text_color(theme.colors.foreground)
             .hover(|style| style.bg(theme.colors.list_hover))
-            .on_click(move |_, window, cx| {
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                crate::logging::info(&format!("菜单点击：{id}"));
                 entity.update(cx, |app, cx| {
                     app.menu = None;
                     handler(app, window, cx);
@@ -5013,6 +5038,118 @@ impl RustOpenApp {
             .into_any_element()
     }
 
+    /// 二进制文件的确认框：说清这是什么类型，给「用默认程序打开」和「仍然以文本打开」两条路。
+    fn binary_dialog(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let (path, note) = self
+            .pending_binary
+            .clone()
+            .unwrap_or_else(|| (PathBuf::new(), String::new()));
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+
+        let system_path = path.clone();
+        let text_path = path.clone();
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.colors.overlay)
+            .child(
+                div()
+                    .w(px(460.0))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .rounded_lg()
+                    .bg(theme.colors.popover)
+                    .border_1()
+                    .border_color(theme.colors.border)
+                    .child(div().text_lg().child("无法以文本打开"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(format!("「{name}」是 {note}，用文本方式打开只会看到乱码。")),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.colors.muted_foreground)
+                            .child("可以交给系统默认程序打开，或者坚持按文本看一眼。"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(Button::new("b-cancel").label("取消").small().on_click({
+                                let entity = entity.clone();
+                                move |_, _, cx| {
+                                    entity.update(cx, |app, cx| {
+                                        app.pending_binary = None;
+                                        cx.notify();
+                                    });
+                                }
+                            }))
+                            .child(
+                                Button::new("b-system")
+                                    .label("用默认程序打开")
+                                    .small()
+                                    .on_click({
+                                        let entity = entity.clone();
+                                        let path = system_path.clone();
+                                        move |_, _, cx| {
+                                            entity.update(cx, |app, cx| {
+                                                app.pending_binary = None;
+                                                let name = file_name_of(&path);
+                                                if open_with_system(&path) {
+                                                    app.notify_message(
+                                                        format!("已交给系统打开 {name}"),
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    app.notify_message(
+                                                        format!("系统没有打开 {name}"),
+                                                        cx,
+                                                    );
+                                                }
+                                                cx.notify();
+                                            });
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new("b-text")
+                                    .label("仍然以文本打开")
+                                    .small()
+                                    .primary()
+                                    .on_click({
+                                        let entity = entity.clone();
+                                        let path = text_path.clone();
+                                        move |_, window, cx| {
+                                            entity.update(cx, |app, cx| {
+                                                app.pending_binary = None;
+                                                app.binary_bypass = Some(path.clone());
+                                                app.open_path(&path, window, cx);
+                                                app.binary_bypass = None;
+                                                cx.notify();
+                                            });
+                                        }
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn confirm_dialog(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let (title, detail) = if self.pending_close {
@@ -5122,6 +5259,7 @@ impl RustOpenApp {
 
 impl Render for RustOpenApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.hwnd = window_hwnd(window).unwrap_or(self.hwnd);
         self.drain_pending(window, cx);
         if !self.pending_actions.is_empty() {
             for action in std::mem::take(&mut self.pending_actions) {
@@ -5339,11 +5477,104 @@ impl Render for RustOpenApp {
         if self.encoding_menu {
             root = root.child(self.encoding_popup(&entity, cx));
         }
+        if self.pending_binary.is_some() {
+            root = root.child(self.binary_dialog(&entity, cx));
+        }
         root
     }
 }
 
 // -------------------------------------------------------------------- 小组件
+
+/// 取文件名做提示：整条路径会把浮层撑得很宽。
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// 交给系统默认程序打开。返回 false 表示系统没接管（没有关联程序、被拒绝等）。
+#[cfg(windows)]
+fn open_with_system(path: &Path) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let op = HSTRING::from("open");
+    let file = HSTRING::from(&*path.to_string_lossy());
+    let result = unsafe { ShellExecuteW(None, &op, &file, None, None, SW_SHOWNORMAL) };
+    result.0 as isize > 32
+}
+
+#[cfg(not(windows))]
+fn open_with_system(_path: &Path) -> bool {
+    false
+}
+
+/// 取窗口的原生 HWND。拿不到时返回 None，调用方按「没有 owner」处理。
+fn window_hwnd(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+        _ => None,
+    }
+}
+
+/// 只拿着一个 HWND 的包装：rfd 要 `HasWindowHandle` 才肯认 owner，
+/// 而 GPUI 的 `Window` 只在 render 里有，没法规避生命周期，就传个裸句柄过去。
+struct ParentHwnd(isize);
+
+impl raw_window_handle::HasWindowHandle for ParentHwnd {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        let hwnd =
+            std::num::NonZeroIsize::new(self.0).ok_or(raw_window_handle::HandleError::Unavailable)?;
+        let raw = raw_window_handle::RawWindowHandle::Win32(
+            raw_window_handle::Win32WindowHandle::new(hwnd),
+        );
+        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(raw) })
+    }
+}
+
+impl raw_window_handle::HasDisplayHandle for ParentHwnd {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        let raw =
+            raw_window_handle::RawDisplayHandle::Windows(raw_window_handle::WindowsDisplayHandle::new());
+        Ok(unsafe { raw_window_handle::DisplayHandle::borrow_raw(raw) })
+    }
+}
+
+/// 在 STA 线程上跑阻塞式系统对话框。
+///
+/// `rfd` 走的是 `IFileDialog`，必须在单线程套间里调；`std::thread::spawn` 出来的
+/// 线程默认是 MTA，直接调时对话框既不出现也不返回，线程会一直卡在 `Show` 里，
+/// 于是 `self.dialog` 永久占位，之后所有「打开文件 / 打开文件夹」都被挡掉。
+/// 这里显式初始化 STA，并在返回后配对 `CoUninitialize`。
+fn with_sta<F>(run: F) -> Option<PathBuf>
+where
+    F: FnOnce() -> Option<PathBuf>,
+{
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
+
+        let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let picked = run();
+        if hr >= 0 {
+            CoUninitialize();
+        }
+        picked
+    }
+    #[cfg(not(windows))]
+    {
+        run()
+    }
+}
 
 /// 让 Windows 自绘的标题栏跟随应用的深浅色。
 ///
@@ -5351,16 +5582,11 @@ impl Render for RustOpenApp {
 /// 白边，割裂得厉害。`DWMWA_USE_IMMERSIVE_DARK_MODE` 在 Win10 1903+ 可用，
 /// 老系统上调用失败也没有副作用，直接忽略。
 fn sync_native_chrome(window: &mut Window, kind: UiTheme) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    let Ok(handle) = HasWindowHandle::window_handle(&*window) else {
-        return;
-    };
-    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+    let Some(hwnd) = window_hwnd(window) else {
         return;
     };
 
-    let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
     let (caption, border, text) = look::window_frame(kind);
     let dark = kind.is_dark();
 
