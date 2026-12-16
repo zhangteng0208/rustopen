@@ -10,6 +10,8 @@ pub struct OutlineItem {
     pub title: String,
     /// 1 起的行号。
     pub line: u32,
+    /// 行首在正文中的字节偏移，供界面直接定位，无需每次从文件头重新数行。
+    pub offset: usize,
 }
 
 const MAX_SYMBOLS: usize = 600;
@@ -75,7 +77,11 @@ pub fn outline_for(lang: &str, text: &str) -> Vec<OutlineItem> {
 fn markdown_outline(text: &str) -> Vec<OutlineItem> {
     let mut out = Vec::new();
     let mut in_fence = false;
+    let bytes = text.as_bytes();
+    let mut line_start = 0;
     for (index, line) in text.lines().enumerate() {
+        let offset = line_start;
+        line_start = next_line_start(bytes, offset, line.len());
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             in_fence = !in_fence;
@@ -100,6 +106,7 @@ fn markdown_outline(text: &str) -> Vec<OutlineItem> {
             depth: (hashes - 1) as u8,
             title: title.to_string(),
             line: index as u32 + 1,
+            offset,
         });
         if out.len() >= MAX_SYMBOLS {
             break;
@@ -110,7 +117,11 @@ fn markdown_outline(text: &str) -> Vec<OutlineItem> {
 
 fn symbol_outline(text: &str) -> Vec<OutlineItem> {
     let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut line_start = 0;
     for (index, line) in text.lines().enumerate() {
+        let offset = line_start;
+        line_start = next_line_start(bytes, offset, line.len());
         if out.len() >= MAX_SYMBOLS {
             break;
         }
@@ -133,7 +144,10 @@ fn symbol_outline(text: &str) -> Vec<OutlineItem> {
             head = next;
         }
         let is_keyword = SYMBOL_KEYWORDS.iter().any(|k| {
-            head == *k || head.starts_with(&format!("{k}:")) || (k.ends_with('!') && head == *k)
+            head == *k
+                || head
+                    .strip_prefix(k)
+                    .is_some_and(|rest| rest.starts_with(':'))
         });
         if !is_keyword {
             continue;
@@ -154,12 +168,26 @@ fn symbol_outline(text: &str) -> Vec<OutlineItem> {
             depth: ((indent / 4).min(3)) as u8,
             title,
             line: index as u32 + 1,
+            offset,
         });
     }
     out
 }
 
+/// `str::lines` 会去掉 `\n` 或 `\r\n`；补回原始终止符长度即为下一行的字节起点。
+fn next_line_start(bytes: &[u8], start: usize, line_len: usize) -> usize {
+    let mut next = start + line_len;
+    if bytes.get(next) == Some(&b'\r') {
+        next += 1;
+    }
+    if bytes.get(next) == Some(&b'\n') {
+        next += 1;
+    }
+    next
+}
+
 /// 1 起行号 → 字节偏移。
+#[cfg(test)]
 pub fn offset_of_line(text: &str, line: u32) -> Option<usize> {
     let line = line.max(1) as usize;
     let mut current = 1;
@@ -226,6 +254,20 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].depth, 0);
         assert_eq!(items[1].depth, 1);
+    }
+
+    #[test]
+    fn outline_offsets_point_at_original_lines() {
+        let markdown = "# 标题\r\n\r\n正文\r\n## 二级\r\n";
+        let items = outline_for("markdown", markdown);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].offset, markdown.find("# 标题").unwrap());
+        assert_eq!(items[1].offset, markdown.find("## 二级").unwrap());
+
+        let code = "// 注释\r\n\r\npub fn main() {\r\n    let x = 1;\r\n}\r\n";
+        let items = outline_for("rust", code);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].offset, code.find("pub fn main").unwrap());
     }
 
     #[test]

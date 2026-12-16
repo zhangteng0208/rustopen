@@ -10,6 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
+use gpui_kit::assets::IconName;
+use gpui_kit::base::{
+    v_virtual_list, InteractiveElementExt as _, ScrollableMask, Scrollbar, ScrollbarMode,
+    VirtualListScrollHandle,
+};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::input::{
@@ -23,16 +28,15 @@ use gpui_kit::component::text::markdown;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Size;
 use gpui_kit::component::{ActiveTheme, Icon, IndexPath, Sizable, Theme, ThemeMode};
-use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::codetheme;
 use crate::fmt;
 use crate::folder::FolderTree;
+use crate::fonts;
 use crate::hotkey::GlobalHotkey;
 use crate::io::{self, Encoding, Eol};
-use crate::fonts;
 use crate::look;
 use crate::outline::{self, OutlineItem};
 use crate::search::SearchState;
@@ -41,8 +45,10 @@ use crate::settings::{CodeTheme, ImageBackdrop, Settings, UiTheme};
 use crate::single_instance::Instance;
 use crate::update;
 
-/// 标签条单行高度；标签变多时整条自动增行，不再横向滚动。
+/// 标签始终排成一行；放不下时横向滚动，把全部空间留给标签。
 const TAB_ROW_HEIGHT: f32 = 34.0;
+/// 横向滚动条单独占一条，不覆盖标签文字和关闭按钮；仅溢出时出现。
+const TAB_SCROLLBAR_HEIGHT: f32 = 12.0;
 /// 单个标签的最大宽度，避免长文件名把一行占满；超出部分省略，悬停看完整路径。
 const TAB_MAX_WIDTH: f32 = 240.0;
 
@@ -121,6 +127,13 @@ enum PendingAction {
     SaveAsTo(usize, PathBuf),
 }
 
+/// Markdown 预览交给渲染器的文本。路径改写与解析都只在文档内容或基目录变化时发生。
+struct PreviewCache {
+    source: SharedString,
+    base: Option<PathBuf>,
+    body: SharedString,
+}
+
 struct Doc {
     path: Option<PathBuf>,
     /// 去重用的规范化键：小写、正斜杠、去掉 `\\?\` 前缀。
@@ -149,6 +162,7 @@ struct Doc {
     chars: usize,
     lines: usize,
     outline: Vec<OutlineItem>,
+    preview: Option<PreviewCache>,
     mtime: Option<SystemTime>,
     /// 查找命中的底色块。跟着 editor 走：编辑器被重建后集合失效，必须置回
     /// `None` 让下次查找重新创建。
@@ -253,7 +267,7 @@ pub struct RustOpenApp {
     last_external_check: Instant,
     /// 左侧目录树；Some 时才显示。
     folder: Option<FolderTree>,
-    folder_scroll: ScrollHandle,
+    folder_scroll: VirtualListScrollHandle,
     /// 后台 PDF 渲染任务：(文档 key, 结果通道)。
     pdf_jobs: Vec<(
         String,
@@ -262,8 +276,14 @@ pub struct RustOpenApp {
     /// 图片 / PDF 视图的可视区尺寸，render 时更新，用于滚动范围与「适应」计算。
     viewport_w: f32,
     viewport_h: f32,
-    /// 标签条实际高度（含多行换行与底边框），由布局回写，供内容区扣减。
-    tabs_height: f32,
+    /// 标签行的横向滚动位置；标签多到放不下时由底部独立滚动条和外层滚轮驱动。
+    tab_scroll: ScrollHandle,
+    /// 上一帧布局测得标签是否溢出；它决定是否显示独立滚动条。
+    tabs_overflow: bool,
+    /// 上一帧标签栏宽度；窗口缩放后把当前标签重新滚到完整可见的位置。
+    tab_viewport_width: f32,
+    /// 新建、打开、切换或关闭标签后，下一帧把当前标签完整滚入可视区。
+    reveal_active_tab: bool,
     /// 正在等待结果的文件对话框（后台线程 + 通道）。
     dialog: Option<(DialogKind, std::sync::mpsc::Receiver<Option<PathBuf>>)>,
     /// 本窗口的原生句柄，render 时记录；系统对话框用它做 owner，才不会开到窗口后面。
@@ -383,11 +403,14 @@ impl RustOpenApp {
             last_autosave: Instant::now(),
             last_external_check: Instant::now(),
             folder: None,
-            folder_scroll: ScrollHandle::new(),
+            folder_scroll: VirtualListScrollHandle::new(),
             pdf_jobs: Vec::new(),
             viewport_w: 0.0,
             viewport_h: 0.0,
-            tabs_height: TAB_ROW_HEIGHT,
+            tab_scroll: ScrollHandle::new(),
+            tabs_overflow: false,
+            tab_viewport_width: 0.0,
+            reveal_active_tab: false,
             dialog: None,
             hwnd: 0,
             pending_actions: Vec::new(),
@@ -538,8 +561,10 @@ impl RustOpenApp {
                 match std::process::Command::new(update::restart_target()).spawn() {
                     Ok(_) => std::process::exit(0),
                     Err(err) => {
-                        self.update_note =
-                            format!("已更新到 {}，但自动重启失败（{err}），请手动重开", staged.version);
+                        self.update_note = format!(
+                            "已更新到 {}，但自动重启失败（{err}），请手动重开",
+                            staged.version
+                        );
                         cx.notify();
                     }
                 }
@@ -551,7 +576,8 @@ impl RustOpenApp {
         }
     }
 
-    fn start_ticker(&mut self, cx: &mut Context<Self>) {        self._ticker = cx.spawn(async move |this, cx| loop {
+    fn start_ticker(&mut self, cx: &mut Context<Self>) {
+        self._ticker = cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(700))
                 .await;
@@ -580,11 +606,8 @@ impl RustOpenApp {
             return;
         }
 
-        let before: std::collections::HashSet<String> = cx
-            .text_system()
-            .all_font_names()
-            .into_iter()
-            .collect();
+        let before: std::collections::HashSet<String> =
+            cx.text_system().all_font_names().into_iter().collect();
 
         let mut fonts = Vec::new();
         let mut families = Vec::new();
@@ -592,7 +615,10 @@ impl RustOpenApp {
             match std::fs::read(path) {
                 Ok(bytes) => {
                     if let Some(name) = fonts::family_name(&bytes) {
-                        if !families.iter().any(|f: &String| f.eq_ignore_ascii_case(&name)) {
+                        if !families
+                            .iter()
+                            .any(|f: &String| f.eq_ignore_ascii_case(&name))
+                        {
                             families.push(name);
                         }
                     }
@@ -602,7 +628,9 @@ impl RustOpenApp {
                     let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
                     fonts.push(std::borrow::Cow::Borrowed(leaked));
                 }
-                Err(error) => crate::logging::warn(&format!("读取字体失败 {}：{error}", path.display())),
+                Err(error) => {
+                    crate::logging::warn(&format!("读取字体失败 {}：{error}", path.display()))
+                }
             }
         }
         if fonts.is_empty() {
@@ -687,9 +715,8 @@ impl RustOpenApp {
                     .position(|font| font == &current)
                     .map(IndexPath::new);
                 let initial = items.clone();
-                let state = cx.new(|cx| {
-                    SelectState::new(initial, index, window, cx).searchable(true)
-                });
+                let state =
+                    cx.new(|cx| SelectState::new(initial, index, window, cx).searchable(true));
                 cx.subscribe(
                     &state,
                     |app, _, event: &SelectEvent<Vec<SharedString>>, cx| {
@@ -816,7 +843,10 @@ impl RustOpenApp {
             SettingsPage::Keys => {}
         }
         self.update_settings(window, cx);
-        self.notify_message(format!("已恢复「{}」的默认值", self.settings_page.label()), cx);
+        self.notify_message(
+            format!("已恢复「{}」的默认值", self.settings_page.label()),
+            cx,
+        );
         cx.notify();
     }
 
@@ -967,7 +997,8 @@ impl RustOpenApp {
             changed = true;
         }
 
-        if let Some((kind, receiver)) = self.dialog.take() {            match receiver.try_recv() {
+        if let Some((kind, receiver)) = self.dialog.take() {
+            match receiver.try_recv() {
                 Ok(Some(path)) => {
                     match kind {
                         DialogKind::OpenFile | DialogKind::OpenFolder => {
@@ -1225,13 +1256,8 @@ impl RustOpenApp {
     /// 规范化路径：既能去重（`.\a.txt` 与 `a.txt` 是同一个文件），又不拿来当
     /// 显示名（`\\?\E:\...` 太丑）。
     fn canonical_key(path: &Path) -> String {
-        let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let text = absolute.to_string_lossy().replace('\\', "/");
-        text.strip_prefix("//?/")
-            .unwrap_or(&text)
-            .to_ascii_lowercase()
+        crate::folder::path_key(path)
     }
-
 
     fn make_editor(
         &mut self,
@@ -1307,11 +1333,13 @@ impl RustOpenApp {
             chars: 0,
             lines: 1,
             outline: Vec::new(),
+            preview: None,
             mtime: None,
             find_marks: None,
             find_ruler: None,
         });
         self.active = self.docs.len() - 1;
+        self.reveal_active_tab = true;
         let handle = editor.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         self.sync_session();
@@ -1326,6 +1354,7 @@ impl RustOpenApp {
             .position(|d| !d.key.is_empty() && d.key == key)
         {
             self.active = existing;
+            self.reveal_active_tab = true;
             self.focus_active(window, cx);
             cx.notify();
             return;
@@ -1379,11 +1408,13 @@ impl RustOpenApp {
                 chars: 0,
                 lines: 0,
                 outline: Vec::new(),
+                preview: None,
                 mtime,
                 find_marks: None,
                 find_ruler: None,
             });
             self.active = self.docs.len() - 1;
+            self.reveal_active_tab = true;
             self.pdf_jobs.push((key, receiver));
             self.session.push_recent(path);
             self.sync_session();
@@ -1415,11 +1446,13 @@ impl RustOpenApp {
                 chars: 0,
                 lines: 0,
                 outline: Vec::new(),
+                preview: None,
                 mtime,
                 find_marks: None,
                 find_ruler: None,
             });
             self.active = self.docs.len() - 1;
+            self.reveal_active_tab = true;
             self.session.push_recent(path);
             self.sync_session();
             self.notify_message(format!("图片预览：{}", path.display()), cx);
@@ -1495,11 +1528,13 @@ impl RustOpenApp {
             chars,
             lines,
             outline,
+            preview: None,
             mtime,
             find_marks: None,
             find_ruler: None,
         });
         self.active = self.docs.len() - 1;
+        self.reveal_active_tab = true;
         self.session.push_recent(path);
         self.sync_session();
         let handle = editor.read(cx).focus_handle(cx);
@@ -1825,6 +1860,8 @@ impl RustOpenApp {
         self.docs.remove(index);
         if self.docs.is_empty() {
             self.active = 0;
+            self.tabs_overflow = false;
+            self.reveal_active_tab = false;
             self.session.clear_open();
             let _ = self.session.save();
             cx.notify();
@@ -1835,6 +1872,7 @@ impl RustOpenApp {
         } else if index < self.active {
             self.active -= 1;
         }
+        self.reveal_active_tab = true;
         // 命中列表属于被关掉的那份文档，换个标签重新算。
         if self.find.open {
             self.refresh_find(cx);
@@ -2232,10 +2270,7 @@ impl RustOpenApp {
             trimmed.starts_with('{') || trimmed.starts_with('[')
         };
         if !fmt::supports(&lang) && !sniffed_json {
-            self.notify_message(
-                "「格式化」目前支持 JSON / JSONC 文件".to_string(),
-                cx,
-            );
+            self.notify_message("「格式化」目前支持 JSON / JSONC 文件".to_string(), cx);
             return;
         }
         match fmt::format_json(&source, self.settings.tab_size) {
@@ -2399,9 +2434,9 @@ impl RustOpenApp {
                 .unwrap_or(0);
             let total = SettingsPage::ALL.len();
             let target = match key {
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" if control => {
-                    SettingsPage::ALL.get((key.as_bytes()[0] - b'1') as usize).copied()
-                }
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" if control => SettingsPage::ALL
+                    .get((key.as_bytes()[0] - b'1') as usize)
+                    .copied(),
                 "up" => Some(SettingsPage::ALL[(here + total - 1) % total]),
                 "down" => Some(SettingsPage::ALL[(here + 1) % total]),
                 _ => None,
@@ -2525,7 +2560,9 @@ impl RustOpenApp {
                     .pdf_pages
                     .iter()
                     .map(|(_, w, _)| *w as f32)
-                    .fold(None, |acc: Option<f32>, w| Some(acc.map_or(w, |a| a.max(w)))),
+                    .fold(None, |acc: Option<f32>, w| {
+                        Some(acc.map_or(w, |a| a.max(w)))
+                    }),
                 _ => None,
             };
             if let Some(w) = page_w.filter(|w| *w > 0.0) {
@@ -2869,7 +2906,9 @@ impl RustOpenApp {
                         IconName::PanelRightClose,
                         "关闭目录树",
                         "",
-                        |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| app.close_folder(cx),
+                        |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                            app.close_folder(cx)
+                        },
                     ));
                 }
                 if image_active || pdf_active {
@@ -2936,9 +2975,7 @@ impl RustOpenApp {
                     IconName::Settings,
                     "设置…",
                     "Ctrl+,",
-                    |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
-                        app.open_settings(cx)
-                    },
+                    |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| app.open_settings(cx),
                 ));
                 96.0
             }
@@ -3000,15 +3037,11 @@ impl RustOpenApp {
                 });
             })
             .child(
-                div()
-                    .w(px(18.0))
-                    .flex()
-                    .items_center()
-                    .child(
-                        Icon::new(icon)
-                            .with_size(Size::Small)
-                            .text_color(theme.colors.foreground.opacity(0.62)),
-                    ),
+                div().w(px(18.0)).flex().items_center().child(
+                    Icon::new(icon)
+                        .with_size(Size::Small)
+                        .text_color(theme.colors.foreground.opacity(0.62)),
+                ),
             )
             .child(div().flex_1().child(label))
             .child(
@@ -3056,15 +3089,11 @@ impl RustOpenApp {
                 });
             })
             .child(
-                div()
-                    .w(px(18.0))
-                    .flex()
-                    .items_center()
-                    .child(
-                        Icon::new(icon)
-                            .with_size(Size::Small)
-                            .text_color(theme.colors.foreground.opacity(0.62)),
-                    ),
+                div().w(px(18.0)).flex().items_center().child(
+                    Icon::new(icon)
+                        .with_size(Size::Small)
+                        .text_color(theme.colors.foreground.opacity(0.62)),
+                ),
             )
             .child(
                 div()
@@ -3175,11 +3204,7 @@ impl RustOpenApp {
                     .cursor_pointer()
                     // 2px 顶部指示条：活动标签唯一的强调，不加边框。
                     .border_t_2()
-                    .border_color(if active {
-                        accent
-                    } else {
-                        theme.colors.tab
-                    })
+                    .border_color(if active { accent } else { theme.colors.tab })
                     .when(active, |el| {
                         el.bg(theme.colors.tab_active)
                             .text_color(theme.colors.tab_active_foreground)
@@ -3193,6 +3218,7 @@ impl RustOpenApp {
                     .on_click(move |_, _, cx| {
                         pick_entity.update(cx, |app, cx| {
                             app.active = index;
+                            app.reveal_active_tab = true;
                             app.sync_readonly_mode(cx);
                             // 命中列表属于上一份文档，换标签要按新文档重算。
                             if app.find.open {
@@ -3239,45 +3265,146 @@ impl RustOpenApp {
             })
             .collect::<Vec<_>>();
 
-        let measured_entity = entity.downgrade();
+        // scroll_to_item 只登记目标；GPUI 在下一帧按最小位移把它完整露出，
+        // 所以可以连续打开很多文件，而不会在这一帧被同步布局打断。
+        if std::mem::take(&mut self.reveal_active_tab) && !self.docs.is_empty() {
+            self.tab_scroll.scroll_to_item(self.active);
+        }
+
+        // 与标签行分开布局的细滚动条：只占底部自己的高度，永远不压住文字。
+        // Always 指“溢出期间始终可见”，不随鼠标移开而淡出；没有溢出时整条不渲染。
+        let scrollbar = Scrollbar::horizontal(&self.tab_scroll)
+            .id("tabs-scrollbar")
+            .mode(ScrollbarMode::Always)
+            .viewport_from_layout()
+            .styles(|styles| {
+                let track = theme.colors.border.opacity(0.4);
+                let track_hover = theme.colors.border.opacity(0.65);
+                let track_active = theme.colors.border.opacity(0.8);
+                let thumb = theme.colors.muted_foreground.opacity(0.55);
+                let thumb_hover = theme.colors.muted_foreground.opacity(0.8);
+                let track_width = px(TAB_SCROLLBAR_HEIGHT);
+                styles
+                    .track(|style| style.bg(track).width(track_width))
+                    .track_hover(|style| style.bg(track_hover).width(track_width))
+                    .track_active(|style| style.bg(track_active).width(track_width))
+                    .thumb(|style| {
+                        style
+                            .bg(thumb)
+                            .width(px(6.0))
+                            .inset(px(3.0))
+                            .radius(px(3.0))
+                            .min_length(px(28.0))
+                    })
+                    .thumb_hover(|style| {
+                        style
+                            .bg(thumb_hover)
+                            .width(px(8.0))
+                            .inset(px(2.0))
+                            .radius(px(4.0))
+                            .min_length(px(28.0))
+                    })
+                    .thumb_active(|style| {
+                        style
+                            .bg(theme.colors.accent.opacity(0.9))
+                            .width(px(8.0))
+                            .inset(px(2.0))
+                            .radius(px(4.0))
+                            .min_length(px(28.0))
+                    })
+            });
+
+        let overflow_entity = entity.downgrade();
         div()
             .flex()
-            .flex_wrap()
-            .items_center()
+            .flex_col()
             .w_full()
-            .min_h(px(TAB_ROW_HEIGHT))
             .flex_shrink_0()
             .bg(theme.colors.tab_bar)
             .border_b_1()
             .border_color(theme.colors.border)
-            .on_children_prepainted(move |bounds, window, _cx| {
-                let measured = if bounds.is_empty() {
-                    TAB_ROW_HEIGHT
-                } else {
-                    let top = bounds
-                        .iter()
-                        .map(|b| f32::from(b.origin.y))
-                        .fold(f32::INFINITY, f32::min);
-                    let bottom = bounds
-                        .iter()
-                        .map(|b| f32::from(b.origin.y) + f32::from(b.size.height))
-                        .fold(f32::NEG_INFINITY, f32::max);
-                    bottom - top + 1.0
-                };
-                let weak = measured_entity.clone();
-                // prepaint 阶段不直接改状态：下一帧回写高度，变化时再触发一次布局。
+            .child(
+                div()
+                    .id("tabs-viewport")
+                    .relative()
+                    .flex()
+                    .flex_row()
+                    .flex_nowrap()
+                    .items_center()
+                    .w_full()
+                    .min_w_0()
+                    .h(px(TAB_ROW_HEIGHT))
+                    .flex_shrink_0()
+                    .overflow_x_hidden()
+                    .child(
+                        div()
+                            .id("tabs-row")
+                            .relative()
+                            .flex()
+                            .flex_row()
+                            .flex_nowrap()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            // 只允许横向滚动；外层滚轮竖向滚动由此处的 mask 转成横向。
+                            .overflow_x_scroll()
+                            .track_scroll(&self.tab_scroll)
+                            .lock_scroll_axis()
+                            .children(tabs),
+                    )
+                    // 不放进被跟踪的标签子节点，滚动条自身不占标签编号。
+                    .child(ScrollableMask::vertical_wheel(&self.tab_scroll)),
+            )
+            .when(self.tabs_overflow, |el| {
+                el.child(
+                    div()
+                        .relative()
+                        .flex()
+                        .w_full()
+                        .h(px(TAB_SCROLLBAR_HEIGHT))
+                        .flex_shrink_0()
+                        .child(scrollbar),
+                )
+            })
+            .on_children_prepainted(move |_bounds, window, _cx| {
+                let weak = overflow_entity.clone();
+                let viewport_width = f32::from(window.viewport_size().width);
+                // prepaint 阶段不直接改状态：下一帧同步溢出，变化时再触发一次布局。
                 window.on_next_frame(move |_, cx| {
                     weak.update(cx, |app, cx| {
-                        if (app.tabs_height - measured).abs() > 0.5 {
-                            app.tabs_height = measured;
+                        let overflow = app.tab_scroll.max_offset().x > px(0.5);
+                        let mut relayout = false;
+                        if app.tabs_overflow != overflow {
+                            app.tabs_overflow = overflow;
+                            relayout = true;
+                        }
+                        if app.tab_viewport_width != viewport_width {
+                            app.tab_viewport_width = viewport_width;
+                            if !app.docs.is_empty() {
+                                app.reveal_active_tab = true;
+                                relayout = true;
+                            }
+                        }
+                        if relayout {
                             cx.notify();
                         }
                     })
                     .ok();
                 });
             })
-            .children(tabs)
             .into_any_element()
+    }
+
+    /// 标签条总高度：单行 + 溢出时的独立滚动条 + 底部 1px 分隔线。
+    fn tab_bar_height(&self) -> f32 {
+        TAB_ROW_HEIGHT
+            + 1.0
+            + if self.tabs_overflow {
+                TAB_SCROLLBAR_HEIGHT
+            } else {
+                0.0
+            }
     }
 
     fn find_panel(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
@@ -3461,40 +3588,39 @@ impl RustOpenApp {
 
     fn outline_panel(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let items = self
-            .docs
-            .get(self.active)
-            .map(|d| d.outline.clone())
-            .unwrap_or_default();
-        let text = self
-            .docs
-            .get(self.active)
-            .map(|d| d.text.to_string())
-            .unwrap_or_default();
-
-        let rows = items.into_iter().enumerate().map(|(ix, item)| {
-            let entity = entity.clone();
-            let offset = outline::offset_of_line(&text, item.line).unwrap_or(0);
-            let end = (offset + item.title.len()).min(text.len());
-            let indent = px(8.0 + item.depth as f32 * 12.0);
-            div()
-                .id(("outline", ix))
-                .h(px(24.0))
-                .pl(indent)
-                .pr_2()
-                .flex()
-                .items_center()
-                .text_sm()
-                .cursor_pointer()
-                .hover(|style| style.bg(theme.colors.list_hover))
-                .on_click(move |_, window, cx| {
-                    let range = offset..end.max(offset);
-                    entity.update(cx, |app, cx| {
-                        app.jump_to(range, window, cx);
-                    });
-                })
-                .child(item.title)
-        });
+        let rows = match self.docs.get(self.active) {
+            Some(doc) => {
+                let text_len = doc.text.len();
+                doc.outline
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, item)| {
+                        let entity = entity.clone();
+                        let offset = item.offset.min(text_len);
+                        let end = offset.saturating_add(item.title.len()).min(text_len);
+                        let indent = px(8.0 + item.depth as f32 * 12.0);
+                        div()
+                            .id(("outline", ix))
+                            .h(px(24.0))
+                            .pl(indent)
+                            .pr_2()
+                            .flex()
+                            .items_center()
+                            .text_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.colors.list_hover))
+                            .on_click(move |_, window, cx| {
+                                let range = offset..end.max(offset);
+                                entity.update(cx, |app, cx| {
+                                    app.jump_to(range, window, cx);
+                                });
+                            })
+                            .child(item.title.clone())
+                    })
+                    .collect::<Vec<_>>()
+            }
+            None => Vec::new(),
+        };
 
         div()
             .w(px(220.0))
@@ -3765,14 +3891,6 @@ impl RustOpenApp {
         cx.notify();
     }
 
-    /// 折叠状态下要跳过的子项。
-    fn visible_folder_entries(&self) -> Vec<crate::folder::FolderEntry> {
-        self.folder
-            .as_ref()
-            .map(|folder| folder.visible())
-            .unwrap_or_default()
-    }
-
     fn folder_panel(&self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let Some(folder) = &self.folder else {
@@ -3783,84 +3901,94 @@ impl RustOpenApp {
             .get(self.active)
             .map(|d| d.key.clone())
             .unwrap_or_default();
-
-        let mut rows = Vec::new();
-        for entry in self.visible_folder_entries() {
-            let is_active =
-                !active_key.is_empty() && Self::canonical_key(&entry.path) == active_key;
-            let collapsed = folder.collapsed.contains(&entry.path);
-            let indent = px(8.0 + entry.depth as f32 * 12.0);
-            let icon = if entry.dir {
-                if collapsed {
-                    "\u{f07b}"
-                } else {
-                    "\u{f07c}"
-                }
-            } else {
-                crate::fileicon::glyph(&entry.name)
-            };
-            let color = if is_active {
-                theme.colors.accent
-            } else if entry.dir {
-                theme.colors.foreground
-            } else {
-                theme.colors.muted_foreground
-            };
-            let icon_color: Hsla = if is_active {
-                theme.colors.accent
-            } else if entry.dir {
-                rgb(0x8FA6C8).into()
-            } else {
-                rgb(crate::fileicon::color(&entry.name)).into()
-            };
-            let icon_font = self.settings.mono_font.clone();
-
-            let row = div()
-                .id(format!("folder:{}", entry.path.to_string_lossy()))
-                .flex()
-                .items_center()
-                .gap_1()
-                .h(px(22.0))
-                .pl(indent)
-                .pr_2()
-                .rounded_sm()
-                .cursor_pointer()
-                .text_xs()
-                .text_color(color)
-                .when(is_active, |el| el.bg(theme.colors.list_hover))
-                .hover(|style| style.bg(theme.colors.list_hover))
-                .child(
-                    div()
-                        .w(px(15.0))
-                        .flex()
-                        .justify_center()
-                        .text_sm()
-                        .text_color(icon_color)
-                        .font_family(icon_font)
-                        .child(icon),
-                )
-                .child(
-                    div()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(entry.name.clone()),
-                )
-                .on_click({
-                    let entity = entity.clone();
-                    let path = entry.path.clone();
-                    let is_dir = entry.dir;
-                    move |_, window, cx| {
-                        entity.update(cx, |app, cx| {
-                            if is_dir {
-                                app.toggle_folder_entry(path.clone(), cx);
+        let mono_font = self.settings.mono_font.clone();
+        let row_sizes = std::rc::Rc::new(vec![size(px(280.0), px(22.0)); folder.visible_len()]);
+        let row_entity = entity.clone();
+        let list = v_virtual_list(
+            entity.clone(),
+            "folder-list",
+            row_sizes,
+            move |app, range, _window, _cx| {
+                let Some(folder) = app.folder.as_ref() else {
+                    return Vec::new();
+                };
+                range
+                    .filter_map(|index| {
+                        let entry = folder.visible_entry(index)?;
+                        let is_active = !active_key.is_empty() && entry.key == active_key;
+                        let collapsed = entry.dir && folder.collapsed.contains(&entry.path);
+                        let indent = px(8.0 + entry.depth as f32 * 12.0);
+                        let icon = if entry.dir {
+                            if collapsed {
+                                "\u{f07b}"
                             } else {
-                                app.open_path(&path, window, cx);
+                                "\u{f07c}"
                             }
-                        });
-                    }
-                });
-            rows.push(row);
-        }
+                        } else {
+                            crate::fileicon::glyph(&entry.name)
+                        };
+                        let color = if is_active {
+                            theme.colors.accent
+                        } else if entry.dir {
+                            theme.colors.foreground
+                        } else {
+                            theme.colors.muted_foreground
+                        };
+                        let icon_color: Hsla = if is_active {
+                            theme.colors.accent
+                        } else if entry.dir {
+                            rgb(0x8FA6C8).into()
+                        } else {
+                            rgb(crate::fileicon::color(&entry.name)).into()
+                        };
+                        let path = entry.path.clone();
+                        let name = entry.name.clone();
+                        let is_dir = entry.dir;
+                        let entity = row_entity.clone();
+                        Some(
+                            div()
+                                .id(("folder-row", index))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .h(px(22.0))
+                                .pl(indent)
+                                .pr_2()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(color)
+                                .when(is_active, |el| el.bg(theme.colors.list_hover))
+                                .hover(|style| style.bg(theme.colors.list_hover))
+                                .child(
+                                    div()
+                                        .w(px(15.0))
+                                        .flex()
+                                        .justify_center()
+                                        .text_sm()
+                                        .text_color(icon_color)
+                                        .font_family(mono_font.clone())
+                                        .child(icon),
+                                )
+                                .child(div().overflow_hidden().whitespace_nowrap().child(name))
+                                .on_click(move |_, window, cx| {
+                                    entity.update(cx, |app, cx| {
+                                        if is_dir {
+                                            app.toggle_folder_entry(path.clone(), cx);
+                                        } else {
+                                            app.open_path(&path, window, cx);
+                                        }
+                                    });
+                                }),
+                        )
+                    })
+                    .collect()
+            },
+        )
+        .track_scroll(&self.folder_scroll)
+        .flex_1()
+        .min_h_0()
+        .w_full();
 
         div()
             .w(px(280.0))
@@ -3921,23 +4049,44 @@ impl RustOpenApp {
             .child(
                 div()
                     .id("folder-tree")
+                    .relative()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .track_scroll(&self.folder_scroll)
-                    .overflow_y_scrollbar()
+                    .w_full()
                     .py_1()
-                    .children(rows),
+                    .child(list)
+                    .child(Scrollbar::vertical(&self.folder_scroll)),
             )
             .into_any_element()
     }
 
-    fn preview_view(&self, doc: &Doc, cx: &mut Context<Self>) -> AnyElement {
+    fn preview_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let base = doc.path.as_deref().and_then(|p| p.parent());
-        let body = crate::mdpaths::rewrite_image_paths(&doc.text, base);
         let width = self.settings.preview_width;
+        let Some(doc) = self.docs.get_mut(self.active) else {
+            return div().into_any_element();
+        };
+        let base = doc.path.as_deref().and_then(|p| p.parent());
+        let cached = doc
+            .preview
+            .as_ref()
+            .filter(|cache| cache.source == doc.text && cache.base.as_deref() == base)
+            .map(|cache| cache.body.clone());
+        let body = match cached {
+            Some(body) => body,
+            None => {
+                let body: SharedString =
+                    crate::mdpaths::rewrite_image_paths(&doc.text, base).into();
+                doc.preview = Some(PreviewCache {
+                    source: doc.text.clone(),
+                    base: base.map(Path::to_path_buf),
+                    body: body.clone(),
+                });
+                body
+            }
+        };
         div()
             .w(px(width))
             .h_full()
@@ -4009,7 +4158,8 @@ impl RustOpenApp {
             meta.push(size);
             meta.push("PDF".to_string());
         } else {
-            meta.push(format!("Ln {line}, Col {col}"));            meta.push(format!("{} 行", doc.map(|d| d.lines).unwrap_or(0)));
+            meta.push(format!("Ln {line}, Col {col}"));
+            meta.push(format!("{} 行", doc.map(|d| d.lines).unwrap_or(0)));
             meta.push(size);
             meta.push(eol.to_string());
             meta.push(lang);
@@ -4256,7 +4406,7 @@ impl RustOpenApp {
         cx.notify();
     }
 
-// ------------------------------------------------------------- 设置窗口
+    // ------------------------------------------------------------- 设置窗口
 
     /// 设置窗口：左栏导航 + 右栏单页表单。
     ///
@@ -4296,14 +4446,11 @@ impl RustOpenApp {
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .px_2()
-                    .children(SettingsPage::ALL.iter().map(|item| {
-                        settings_nav_item(&theme, entity, *item, *item == page)
-                    })),
+                div().flex().flex_col().gap(px(2.0)).px_2().children(
+                    SettingsPage::ALL
+                        .iter()
+                        .map(|item| settings_nav_item(&theme, entity, *item, *item == page)),
+                ),
             )
             .child(div().flex_1())
             .child(
@@ -4420,24 +4567,13 @@ impl RustOpenApp {
             .flex_col()
             .child(header)
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .h_full()
-                            .overflow_y_scrollbar()
-                            .id(format!("settings-scroll-{}", page.label()))
-                            .child(
-                                div()
-                                    .px_5()
-                                    .py_4()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_4()
-                                    .child(body),
-                            ),
-                    ),
+                div().flex_1().min_h_0().child(
+                    div()
+                        .h_full()
+                        .overflow_y_scrollbar()
+                        .id(format!("settings-scroll-{}", page.label()))
+                        .child(div().px_5().py_4().flex().flex_col().gap_4().child(body)),
+                ),
             )
             .child(footer);
 
@@ -4472,11 +4608,7 @@ impl RustOpenApp {
     }
 
     /// 只构建当前页的表单内容。
-    fn settings_page_body(
-        &self,
-        entity: &Entity<Self>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn settings_page_body(&self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let s = &self.settings;
         let dark = s.ui_theme.is_dark();
@@ -4562,10 +4694,7 @@ impl RustOpenApp {
                         .w(px(210.0))
                         .menu_width(px(300.0))
                         .into_any_element(),
-                    None => div()
-                        .text_sm()
-                        .child(s.ui_font.clone())
-                        .into_any_element(),
+                    None => div().text_sm().child(s.ui_font.clone()).into_any_element(),
                 };
 
                 groups.push(settings_group(
@@ -4689,9 +4818,12 @@ impl RustOpenApp {
                             &theme,
                             "行号",
                             Some("编辑器左侧的行号槽".into()),
-                            settings_switch("set-gutter", entity, s.show_line_numbers, |app, on| {
-                                app.settings.show_line_numbers = on
-                            }),
+                            settings_switch(
+                                "set-gutter",
+                                entity,
+                                s.show_line_numbers,
+                                |app, on| app.settings.show_line_numbers = on,
+                            ),
                         ),
                         settings_row(
                             &theme,
@@ -4705,9 +4837,12 @@ impl RustOpenApp {
                             &theme,
                             "空白字符",
                             Some("把空格与制表符画成点，对齐一目了然".into()),
-                            settings_switch("set-whitespace", entity, s.show_whitespace, |app, on| {
-                                app.settings.show_whitespace = on
-                            }),
+                            settings_switch(
+                                "set-whitespace",
+                                entity,
+                                s.show_whitespace,
+                                |app, on| app.settings.show_whitespace = on,
+                            ),
                         ),
                         settings_row(
                             &theme,
@@ -4755,8 +4890,10 @@ impl RustOpenApp {
                         }),
                     )],
                 ));
-                let backdrop_labels: Vec<&'static str> =
-                    ImageBackdrop::all().iter().map(|mode| mode.label()).collect();
+                let backdrop_labels: Vec<&'static str> = ImageBackdrop::all()
+                    .iter()
+                    .map(|mode| mode.label())
+                    .collect();
                 let backdrop_index = ImageBackdrop::all()
                     .iter()
                     .position(|mode| *mode == s.image_backdrop)
@@ -4797,7 +4934,9 @@ impl RustOpenApp {
                             entity,
                             &["480", "560", "720", "900"],
                             width_index,
-                            |app, index| app.settings.preview_width = [480.0, 560.0, 720.0, 900.0][index],
+                            |app, index| {
+                                app.settings.preview_width = [480.0, 560.0, 720.0, 900.0][index]
+                            },
                         ),
                     )],
                 ));
@@ -4825,8 +4964,7 @@ impl RustOpenApp {
                                 &["关闭", "10 秒", "30 秒", "60 秒"],
                                 autosave_index,
                                 |app, index| {
-                                    app.settings.autosave_seconds =
-                                        [0u32, 10, 30, 60][index]
+                                    app.settings.autosave_seconds = [0u32, 10, 30, 60][index]
                                 },
                             ),
                         ),
@@ -5016,7 +5154,11 @@ impl RustOpenApp {
                 let check_button = {
                     let entity = entity.clone();
                     Button::new("update-check")
-                        .label(if busy { "检查中…" } else { "检查并下载" })
+                        .label(if busy {
+                            "检查中…"
+                        } else {
+                            "检查并下载"
+                        })
                         .small()
                         .when(!busy, |b| b.primary())
                         .on_click(move |_, _, cx| {
@@ -5092,7 +5234,11 @@ impl RustOpenApp {
                             let entity = entity.clone();
                             let latest = self.update_latest.clone();
                             Button::new("update-skip")
-                                .label(if skipped { "取消跳过" } else { "跳过这个版本" })
+                                .label(if skipped {
+                                    "取消跳过"
+                                } else {
+                                    "跳过这个版本"
+                                })
                                 .small()
                                 .on_click(move |_, _, cx| {
                                     let latest = latest.clone();
@@ -5463,7 +5609,8 @@ impl Render for RustOpenApp {
             vw -= 220.0;
         }
         self.viewport_w = vw.max(160.0);
-        self.viewport_h = (f32::from(viewport.height) - 32.0 - self.tabs_height - 26.0).max(160.0);
+        self.viewport_h =
+            (f32::from(viewport.height) - 32.0 - self.tab_bar_height() - 26.0).max(160.0);
 
         let body: AnyElement = if self.docs.is_empty() {
             div()
@@ -5509,7 +5656,7 @@ impl Render for RustOpenApp {
             };
             let editor = self.docs[self.active].editor.clone();
             let preview = if show_preview {
-                Some(self.preview_view(&self.docs[self.active], cx))
+                Some(self.preview_view(cx))
             } else {
                 None
             };
@@ -5685,8 +5832,8 @@ impl raw_window_handle::HasWindowHandle for ParentHwnd {
     fn window_handle(
         &self,
     ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
-        let hwnd =
-            std::num::NonZeroIsize::new(self.0).ok_or(raw_window_handle::HandleError::Unavailable)?;
+        let hwnd = std::num::NonZeroIsize::new(self.0)
+            .ok_or(raw_window_handle::HandleError::Unavailable)?;
         let raw = raw_window_handle::RawWindowHandle::Win32(
             raw_window_handle::Win32WindowHandle::new(hwnd),
         );
@@ -5698,8 +5845,9 @@ impl raw_window_handle::HasDisplayHandle for ParentHwnd {
     fn display_handle(
         &self,
     ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
-        let raw =
-            raw_window_handle::RawDisplayHandle::Windows(raw_window_handle::WindowsDisplayHandle::new());
+        let raw = raw_window_handle::RawDisplayHandle::Windows(
+            raw_window_handle::WindowsDisplayHandle::new(),
+        );
         Ok(unsafe { raw_window_handle::DisplayHandle::borrow_raw(raw) })
     }
 }
@@ -5861,11 +6009,7 @@ fn default_app_hint() -> String {
 }
 
 /// 一组设置：一张卡片，行与行之间插一条 1px 细线，行自己不带边框。
-fn settings_group(
-    theme: &Theme,
-    title: Option<&'static str>,
-    rows: Vec<AnyElement>,
-) -> AnyElement {
+fn settings_group(theme: &Theme, title: Option<&'static str>, rows: Vec<AnyElement>) -> AnyElement {
     let mut card = div()
         .rounded_md()
         .border_1()
@@ -6242,7 +6386,6 @@ fn truncate_path(path: &str, max: usize) -> String {
     format!("{head}…{tail}")
 }
 
-
 /// 二进制文件判定：`open_path` 与 `reload_active` 必须用同一份，否则会出现
 /// 「打开时只读、重新载入后变可写」。读不出来就当文本，交给后面的解码去判。
 fn looks_binary_file(path: &Path) -> bool {
@@ -6274,7 +6417,10 @@ fn trailing_letters(name: &str) -> String {
 fn next_untitled_title<'a>(titles: impl Iterator<Item = &'a str>) -> String {
     let mut max = 0usize;
     for title in titles {
-        let rest = match title.strip_prefix("空白-").or_else(|| title.strip_prefix("未命名-")) {
+        let rest = match title
+            .strip_prefix("空白-")
+            .or_else(|| title.strip_prefix("未命名-"))
+        {
             Some(rest) => rest,
             None => continue,
         };
@@ -6324,14 +6470,17 @@ mod language_tests {
             "空白-3"
         );
         // 关掉 2 号后再新建：仍然接着最大编号往下走，不重号。
-        assert_eq!(next_untitled_title(["空白-1", "空白-3"].into_iter()), "空白-4");
+        assert_eq!(
+            next_untitled_title(["空白-1", "空白-3"].into_iter()),
+            "空白-4"
+        );
         // 兼容旧版本留下的名字。
         assert_eq!(next_untitled_title(["未命名-1"].into_iter()), "空白-2");
     }
 
     #[test]
     fn closing_the_window_only_minimizes() {
-        use super::{CloseAction, close_action};
+        use super::{close_action, CloseAction};
         // 默认设置：点关闭按钮只收起，热键继续活着。
         assert_eq!(close_action(false, true), CloseAction::Minimize);
         // 菜单「退出」/ Ctrl+Q 才是真退出。
@@ -6341,19 +6490,3 @@ mod language_tests {
         assert_eq!(close_action(true, false), CloseAction::Quit);
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

@@ -26,11 +26,16 @@ fn rewrite_line_into(line: &str, base: &Path, out: &mut String) {
     let bytes = line.as_bytes();
     let mut i = 0;
     let mut copied = 0;
+    // `](` 的位置只向后搜索。没有配对的 `![` 再多也不重复扫描整段余串。
+    let mut next_md_close = line.find("](");
 
     while i < bytes.len() {
         // Markdown 图片： ![alt](src)
         if bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
-            if let Some(close) = line[i..].find("](").map(|p| i + p) {
+            while next_md_close.is_some_and(|close| close < i) {
+                next_md_close = line[i..].find("](").map(|p| i + p);
+            }
+            if let Some(close) = next_md_close {
                 let start = close + 2;
                 if let Some((src, end)) = read_destination(line, start) {
                     if let Some(replacement) = resolve(src, base) {
@@ -47,7 +52,11 @@ fn rewrite_line_into(line: &str, base: &Path, out: &mut String) {
         }
 
         // HTML 图片： <img src="...">
-        if bytes[i] == b'<' && line[i..].to_ascii_lowercase().starts_with("<img") {
+        if bytes[i] == b'<'
+            && bytes
+                .get(i..i + 4)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case(b"<img"))
+        {
             if let Some(src_start) = find_src_attr(line, i) {
                 if let Some((src, end)) = read_quoted(line, src_start) {
                     if let Some(replacement) = resolve(src, base) {
@@ -86,10 +95,21 @@ fn read_destination(line: &str, start: usize) -> Option<(&str, usize)> {
 }
 
 fn find_src_attr(line: &str, from: usize) -> Option<usize> {
-    let lower = line[from..].to_ascii_lowercase();
-    let idx = lower.find("src")?;
-    let mut pos = from + idx + 3;
     let bytes = line.as_bytes();
+    // 只在当前标签内查找，避免大量未闭合的 `<img>` 退化成平方扫描。
+    let tag_end = bytes[from..]
+        .iter()
+        .position(|&b| b == b'>')
+        .map(|offset| from + offset)
+        .unwrap_or(bytes.len());
+    let mut pos = from + 4;
+    while pos + 3 <= tag_end && !bytes[pos..pos + 3].eq_ignore_ascii_case(b"src") {
+        pos += 1;
+    }
+    if pos + 3 > tag_end {
+        return None;
+    }
+    pos += 3;
     while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
         pos += 1;
     }
@@ -133,12 +153,17 @@ fn resolve(src: &str, base: &Path) -> Option<String> {
 }
 
 fn is_remote(src: &str) -> bool {
-    let lower = src.to_ascii_lowercase();
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("data:")
-        || lower.starts_with("mailto:")
-        || lower.starts_with("//")
+    let bytes = src.as_bytes();
+    let starts_with_ignore_ascii_case = |prefix: &[u8]| {
+        bytes
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    starts_with_ignore_ascii_case(b"http://")
+        || starts_with_ignore_ascii_case(b"https://")
+        || starts_with_ignore_ascii_case(b"data:")
+        || starts_with_ignore_ascii_case(b"mailto:")
+        || starts_with_ignore_ascii_case(b"//")
         || src.starts_with('#')
         || src.starts_with('/')
         || src.starts_with('\\')

@@ -13,6 +13,8 @@ const SKIP: [&str; 6] = ["target", ".git", "node_modules", ".idea", "dist", ".ne
 #[derive(Clone, Debug)]
 pub struct FolderEntry {
     pub path: PathBuf,
+    /// 规范化键，扫描时只算一次；界面高亮活动文件时不再访问磁盘。
+    pub key: String,
     pub name: String,
     pub depth: usize,
     pub dir: bool,
@@ -25,6 +27,7 @@ pub struct FolderTree {
     pub name: String,
     pub entries: Vec<FolderEntry>,
     pub collapsed: HashSet<PathBuf>,
+    visible_indices: Vec<usize>,
 }
 
 impl FolderTree {
@@ -35,29 +38,34 @@ impl FolderTree {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| root.display().to_string());
         let entries = build_entries(&root);
-        Self {
+        let mut tree = Self {
             root,
             name,
             entries,
             collapsed: HashSet::new(),
-        }
+            visible_indices: Vec::new(),
+        };
+        tree.rebuild_visible();
+        tree
     }
 
     /// 折叠/展开一个子目录，返回操作后它是否处于折叠状态。
     pub fn toggle(&mut self, path: &Path) -> bool {
-        if self.collapsed.remove(path) {
+        let collapsed = if self.collapsed.remove(path) {
             false
         } else {
             self.collapsed.insert(path.to_path_buf());
             true
-        }
+        };
+        self.rebuild_visible();
+        collapsed
     }
 
-    /// 当前应该显示的行：折叠目录的子项被跳过。
-    pub fn visible(&self) -> Vec<FolderEntry> {
+    /// 只重算可见行的下标；折叠操作不频繁，渲染时直接按虚表下标借用条目。
+    fn rebuild_visible(&mut self) {
         let mut out = Vec::new();
         let mut hidden_below: Option<usize> = None;
-        for entry in &self.entries {
+        for (index, entry) in self.entries.iter().enumerate() {
             if let Some(depth) = hidden_below {
                 if entry.depth > depth {
                     continue;
@@ -67,14 +75,41 @@ impl FolderTree {
             if entry.dir && self.collapsed.contains(&entry.path) {
                 hidden_below = Some(entry.depth);
             }
-            out.push(entry.clone());
+            out.push(index);
         }
-        out
+        self.visible_indices = out;
+    }
+
+    /// 当前应该显示的行：折叠目录的子项被跳过。借用条目，不复制路径和名称。
+    #[cfg(test)]
+    pub fn visible(&self) -> impl Iterator<Item = &FolderEntry> + '_ {
+        self.visible_indices
+            .iter()
+            .map(move |&index| &self.entries[index])
+    }
+
+    pub fn visible_len(&self) -> usize {
+        self.visible_indices.len()
+    }
+
+    pub fn visible_entry(&self, index: usize) -> Option<&FolderEntry> {
+        self.visible_indices
+            .get(index)
+            .and_then(|&entry| self.entries.get(entry))
     }
 
     pub fn truncated(&self) -> bool {
         self.entries.len() >= MAX_ENTRIES
     }
+}
+
+/// 去重用的路径键：解析为绝对路径、统一斜杠、去掉 Windows verbatim 前缀并小写。
+pub fn path_key(path: &Path) -> String {
+    let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = absolute.to_string_lossy().replace('\\', "/");
+    text.strip_prefix("//?/")
+        .unwrap_or(&text)
+        .to_ascii_lowercase()
 }
 
 /// 深度优先展开：目录在前、同层按名称排序。
@@ -102,6 +137,7 @@ pub fn build_entries(root: &Path) -> Vec<FolderEntry> {
             }
             let path = item.path();
             out.push(FolderEntry {
+                key: path_key(&path),
                 path: path.clone(),
                 name,
                 depth,
@@ -172,13 +208,13 @@ mod tests {
             .map(|e| e.path.clone())
             .unwrap();
         assert!(tree.toggle(&src));
-        let names: Vec<String> = tree.visible().into_iter().map(|e| e.name).collect();
+        let names: Vec<String> = tree.visible().map(|e| e.name.clone()).collect();
         assert!(names.contains(&"src".to_string()));
         assert!(!names.contains(&"inner".to_string()));
         assert!(names.contains(&"top.txt".to_string()));
 
         assert!(!tree.toggle(&src));
-        assert!(tree.visible().iter().any(|e| e.name == "inner"));
+        assert!(tree.visible().any(|e| e.name == "inner"));
 
         std::fs::remove_dir_all(&root).unwrap();
     }
