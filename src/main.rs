@@ -7,6 +7,7 @@
 
 mod codetheme;
 mod console;
+mod fileicon;
 mod folder;
 mod fonts;
 mod fmt;
@@ -306,7 +307,6 @@ fn main() {
         }
     });
 }
-
 
 
 

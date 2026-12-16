@@ -3792,12 +3792,12 @@ impl RustOpenApp {
             let indent = px(8.0 + entry.depth as f32 * 12.0);
             let icon = if entry.dir {
                 if collapsed {
-                    "▸"
+                    "\u{f07b}"
                 } else {
-                    "▾"
+                    "\u{f07c}"
                 }
             } else {
-                "·"
+                crate::fileicon::glyph(&entry.name)
             };
             let color = if is_active {
                 theme.colors.accent
@@ -3806,6 +3806,14 @@ impl RustOpenApp {
             } else {
                 theme.colors.muted_foreground
             };
+            let icon_color: Hsla = if is_active {
+                theme.colors.accent
+            } else if entry.dir {
+                rgb(0x8FA6C8).into()
+            } else {
+                rgb(crate::fileicon::color(&entry.name)).into()
+            };
+            let icon_font = self.settings.mono_font.clone();
 
             let row = div()
                 .id(format!("folder:{}", entry.path.to_string_lossy()))
@@ -3821,7 +3829,16 @@ impl RustOpenApp {
                 .text_color(color)
                 .when(is_active, |el| el.bg(theme.colors.list_hover))
                 .hover(|style| style.bg(theme.colors.list_hover))
-                .child(div().w(px(10.0)).child(icon))
+                .child(
+                    div()
+                        .w(px(15.0))
+                        .flex()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(icon_color)
+                        .font_family(icon_font)
+                        .child(icon),
+                )
                 .child(
                     div()
                         .overflow_hidden()
