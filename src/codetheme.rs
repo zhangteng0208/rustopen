@@ -30,6 +30,8 @@ struct Palette {
     punctuation: &'static str,
     /// 调色板自带深色画布：不跟随界面主题，也不做提亮处理。
     self_canvas: bool,
+    /// 关键字加粗：无彩配色里没有色相可用，只能靠字重把关键字顶出来。
+    bold_keyword: bool,
 }
 
 const WARM: Palette = Palette {
@@ -52,6 +54,7 @@ const WARM: Palette = Palette {
     title: "#0B5C8A",
     punctuation: "#6B727D",
     self_canvas: false,
+    bold_keyword: false,
 };
 
 /// Claude 的语法配色：奶油画布（#FAF9F5）+ 暖墨正文，关键字取珊瑚的深一档
@@ -77,6 +80,7 @@ const CLAUDE: Palette = Palette {
     title: "#2F7D6F",
     punctuation: "#6C6A64",
     self_canvas: false,
+    bold_keyword: false,
 };
 
 /// Apple：纯白画布 + Action Blue。整个色板只有蓝与灰阶两族 —— 关键字用
@@ -102,14 +106,19 @@ const APPLE: Palette = Palette {
     title: "#1D1D1F",
     punctuation: "#86868B",
     self_canvas: false,
+    bold_keyword: false,
 };
 
 /// SpaceX：纯黑画布 + 白字。公文里写死了"黑与白就是全部色彩"，所以这套
 /// 没有色相，只有明度：关键字最亮、注释最暗，中间靠冷灰分档。
 /// 唯一的冷调来自 canvas-cool #F0F0FA，用来给数字/类型一点冷光。
+///
+/// 正文从纯白退到 #D8D8DE：关键字原本和正文同是 #FFFFFF，扫代码时找不到
+/// 结构。压暗正文一档、关键字留在纯白并加粗（`bold_keyword`），黑底上也
+/// 能一眼分辨，同时不需要引入任何色相。
 const SPACEX: Palette = Palette {
     bg: "#000000",
-    fg: "#FFFFFF",
+    fg: "#D8D8DE",
     active_line: "#0F0F11",
     line_number: "#4C4C52",
     active_line_number: "#FFFFFF",
@@ -127,6 +136,7 @@ const SPACEX: Palette = Palette {
     title: "#FFFFFF",
     punctuation: "#7A7E8A",
     self_canvas: true,
+    bold_keyword: true,
 };
 
 /// DeepSeek：白纸画布 + 钴蓝关键字。官网全站只有 logo、发送键和激活的
@@ -152,6 +162,7 @@ const DEEPSEEK: Palette = Palette {
     title: "#152443",
     punctuation: "#575757",
     self_canvas: false,
+    bold_keyword: false,
 };
 
 const SOLARIZED: Palette = Palette {
@@ -174,6 +185,7 @@ const SOLARIZED: Palette = Palette {
     title: "#268BD2",
     punctuation: "#93A1A1",
     self_canvas: false,
+    bold_keyword: false,
 };
 
 const GITHUB: Palette = Palette {
@@ -196,6 +208,7 @@ const GITHUB: Palette = Palette {
     title: "#0550AE",
     punctuation: "#6E7781",
     self_canvas: false,
+    bold_keyword: false,
 };
 
 /// Dracula 1.2.5 的配色，取自 dracula/highlightjs 的 `dracula.css`：
@@ -221,6 +234,7 @@ const DRACULA: Palette = Palette {
     title: "#50FA7B",
     punctuation: "#F8F8F2",
     self_canvas: true,
+    bold_keyword: false,
 };
 
 fn palette(theme: CodeTheme) -> &'static Palette {
@@ -349,6 +363,17 @@ pub fn theme_json(theme: CodeTheme, ui_dark: bool) -> String {
         p.active_line_number.to_string()
     };
 
+    // 无彩色板只靠字重把关键字顶出来。`ThemeStyle::font_weight` 走
+    // serde_repr，序列化成数字（700），写成 "bold" 会让整份主题反序列化失败，
+    // 而 ui.rs 那边失败是静默回退，等于配色全丢。
+    let strong = |c: &str| {
+        if p.bold_keyword {
+            serde_json::json!({ "color": c, "font_weight": 700 })
+        } else {
+            serde_json::json!({ "color": c })
+        }
+    };
+
     let value = serde_json::json!({
         "name": theme.label(),
         "appearance": if dark { "dark" } else { "light" },
@@ -360,7 +385,7 @@ pub fn theme_json(theme: CodeTheme, ui_dark: bool) -> String {
             "editor.active_line_number": active_line_number,
             "editor.gutter.background": gutter,
             "syntax": {
-                "attribute": { "color": adjust(p.keyword) },
+                "attribute": strong(&adjust(p.keyword)),
                 "boolean": { "color": adjust(p.constant) },
                 "comment": { "color": comment },
                 "comment.doc": { "color": comment },
@@ -369,7 +394,7 @@ pub fn theme_json(theme: CodeTheme, ui_dark: bool) -> String {
                 "embedded": { "color": adjust(p.fg) },
                 "enum": { "color": adjust(p.type_) },
                 "function": { "color": adjust(p.function) },
-                "keyword": { "color": adjust(p.keyword) },
+                "keyword": strong(&adjust(p.keyword)),
                 "label": { "color": adjust(p.property) },
                 "number": { "color": adjust(p.number) },
                 "operator": { "color": adjust(p.operator) },
@@ -406,6 +431,11 @@ mod tests {
                 let v: serde_json::Value =
                     serde_json::from_str(&text).expect("palette must be valid JSON");
                 assert!(v["style"]["syntax"]["keyword"]["color"].is_string());
+                // ui.rs 用 `if let Ok(..)` 接高亮主题，解析失败会静默回退到默认
+                // 配色。字段名或类型写错时用户只看到"配色没生效"，所以这里让
+                // 真正的 HighlightTheme 也吃一遍。
+                serde_json::from_str::<gpui_kit::component::highlighter::HighlightTheme>(&text)
+                    .unwrap_or_else(|err| panic!("{} 的配色被高亮器拒绝：{err}", theme.label()));
                 // Dracula 自带深色画布，界面浅色时 appearance 也是 dark。
                 let expected = if dark || palette(*theme).self_canvas {
                     "dark"
@@ -481,9 +511,22 @@ mod tests {
             // 自带画布，浅色界面下也是纯黑。
             assert_eq!(v["appearance"], "dark");
             assert_eq!(v["style"]["editor.background"], "#000000");
-            assert_eq!(v["style"]["editor.foreground"], "#FFFFFF");
+            assert_eq!(v["style"]["editor.foreground"], "#D8D8DE");
             assert_eq!(v["style"]["syntax"]["keyword"]["color"], "#FFFFFF");
             assert_eq!(v["style"]["syntax"]["comment"]["color"], "#5A5A5F");
+        }
+    }
+
+    #[test]
+    fn spacex_keyword_stands_above_body_text() {
+        for ui_dark in [false, true] {
+            let v: serde_json::Value =
+                serde_json::from_str(&theme_json(CodeTheme::SpaceX, ui_dark)).unwrap();
+            let body = v["style"]["editor.foreground"].as_str().unwrap();
+            let keyword = v["style"]["syntax"]["keyword"]["color"].as_str().unwrap();
+            // 关键字和正文同色等于没有强调，这套黑白配色只能靠纯白 + 加粗拉开。
+            assert_ne!(body, keyword, "SpaceX 的关键字必须比正文白");
+            assert_eq!(v["style"]["syntax"]["keyword"]["font_weight"], 700);
         }
     }
 
@@ -527,4 +570,3 @@ mod tests {
         }
     }
 }
-
