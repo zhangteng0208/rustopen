@@ -239,16 +239,6 @@ pub struct Settings {
     pub update_on_start: bool,
     /// 上次检查到的新版本号，用来避免每次启动都提醒同一个版本。
     pub update_skipped: String,
-    /// API 面板里 SM4 解密用的密钥。刻意存进设置：同一套后端接口的密钥
-    /// 基本不变，每次开面板重新敲一遍太蠢。写法接受 32 位 hex、24 字符
-    /// base64 或 16 个 ASCII 字符（见 [`crate::sm4::parse_fixed`]）。
-    pub sm4_key: String,
-    /// SM4 的 IV；ECB 用不到。
-    pub sm4_iv: String,
-    /// "cbc" 或 "ecb"。
-    pub sm4_mode: String,
-    /// "pkcs7" / "zero" / "none"。
-    pub sm4_padding: String,
 }
 
 impl Default for Settings {
@@ -278,10 +268,6 @@ impl Default for Settings {
             update_source: String::new(),
             update_on_start: false,
             update_skipped: String::new(),
-            sm4_key: String::new(),
-            sm4_iv: String::new(),
-            sm4_mode: "cbc".to_string(),
-            sm4_padding: "pkcs7".to_string(),
         }
     }
 }

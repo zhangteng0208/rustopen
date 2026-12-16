@@ -217,7 +217,6 @@ src/
   main.rs            入口、命令行、单实例转发、窗口创建
   ui.rs              界面 chrome：菜单栏 / 标签 / 编辑器 / 预览 / 查找 / 大纲 / 状态栏 / 设置面板
   io.rs              编码与换行识别、原子写入、图片尺寸、二进制嗅探
-  api.rs             curl 粘贴解析（bash/PowerShell/cmd）+ WinHTTP 同步发送与响应解码
   settings.rs        设置模型、读写、字体枚举
   codetheme.rs       四套代码配色，生成 Zed 兼容的 HighlightTheme JSON
   shellmenu.rs       右键菜单 / ProgID / 打开方式的注册、注销、导出 .reg、自愈
@@ -268,7 +267,7 @@ cargo build --release
 cargo test
 ```
 
-135 个单元测试，覆盖：编码往返（UTF-8 / BOM / UTF-16 / GBK）、按指定编码重解码、换行符还原、原子写入与回滚、二进制嗅探与打开前的类型识别（xlsx/docx/pptx 等）与图片尺寸、curl 解析（bash / PowerShell / cmd 四种复制格式、续行、`--data-raw`、`-u` 转 Basic、方法推导）、查找替换（含重叠匹配）、JSON / JSONC 重排版、大纲抽取与行列换算、会话与最近文件、单实例锁与转发队列、Markdown 相对路径改写、设置序列化容错与字体保留、八套配色 JSON 的可解析性与各套品牌色落地（奶油底、纯白纸、纯黑画布、雾蓝面板）、版本号比较、更新源解析（自家清单、GitHub Releases 两种载荷、asset digest 与 `.sha256` 旁注）、URL 拆分、SHA-256 已知向量、带 BOM 的清单解码。
+133 个单元测试，覆盖：编码往返（UTF-8 / BOM / UTF-16 / GBK）、按指定编码重解码、换行符还原、原子写入与回滚、二进制嗅探与打开前的类型识别（xlsx/docx/pptx 等）与图片尺寸、查找替换（含重叠匹配）、JSON / JSONC 重排版、大纲抽取与行列换算、会话与最近文件、单实例锁与转发队列、Markdown 相对路径改写、设置序列化容错与字体保留、八套配色 JSON 的可解析性与各套品牌色落地（奶油底、纯白纸、纯黑画布、雾蓝面板）、版本号比较、更新源解析（自家清单、GitHub Releases 两种载荷、asset digest 与 `.sha256` 旁注）、URL 拆分、SHA-256 已知向量、带 BOM 的清单解码。
 
 ## 已知限制
 
