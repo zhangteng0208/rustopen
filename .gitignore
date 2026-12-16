@@ -18,8 +18,13 @@
 # Local scratch output (AI-generated drafts, screenshots, temp images)
 dsh-image-gen/
 *.log
+__pycache__/
+*.pyc
 
 # OS junk
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# 根目录的设计稿截图（docs/ 下的配图照常跟踪）
+/*.png

@@ -17,6 +17,7 @@
 //! 写入方式是把整份 `.reg`（UTF-16LE + BOM）交给 `reg import` 一次执行，
 //! 而不是像 0.1 那样每个键 fork 一次 `reg.exe`（约 30 次进程创建）。
 
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -339,6 +340,96 @@ pub fn uninstall() -> Result<(), String> {
 /// Windows 10/11 会用 `UserChoice`（带哈希）覆盖这里的设置；当系统已经记录过
 /// 用户选择时，本函数只能让 RustOpen 出现在「打开方式」里，无法强改默认程序。
 pub fn associate_extension(ext: &str) -> Result<(), String> {
+    let contents = associate_reg_text(ext)?;
+    import(&contents)
+}
+
+/// 单个扩展名的注册表文本。
+///
+/// 危险扩展名（`.bat` / `.ps1` / `.html` …）只登记「打开方式」候选，
+/// **不动默认值，也不挂命令**——把 `.bat` 的默认值改成编辑器，等于双击脚本不再执行。
+fn associate_reg_text(ext: &str) -> Result<String, String> {
+    let ext = normalize_ext(ext)?;
+    let key = format!("HKEY_CURRENT_USER\\Software\\Classes\\{ext}");
+    let mut s = header();
+    if !RISKY.contains(&ext.as_str()) {
+        s.push_str(&format!("[{key}]\r\n@=\"{PROGID}\"\r\n\r\n"));
+        if let Ok(exe) = std::env::current_exe() {
+            s.push_str(&format!(
+                "[{key}\\shell\\open\\command]\r\n@=\"\\\"{}\\\" \\\"%1\\\"\"\r\n\r\n",
+                reg_escape(&exe.to_string_lossy())
+            ));
+        }
+    }
+    s.push_str(&format!(
+        "[{key}\\OpenWithProgids]\r\n\"{PROGID}\"=hex(0):\r\n"
+    ));
+    Ok(s)
+}
+
+/// 解除我们对某个扩展名的接管：只把「默认值」清掉，让它回落到系统原来的
+/// 处理器；`OpenWithProgids` 这类候选登记留着，「打开方式」里仍能选 RustOpen。
+///
+/// 返回是否真的改了什么（默认值本来就不是我们时返回 `false`）。
+pub fn release_extension(ext: &str) -> Result<bool, String> {
+    let ext = normalize_ext(ext)?;
+    let key = format!(r"HKCU\Software\Classes\{ext}");
+    let mut changed = false;
+    let current = run(&["query", &key, "/ve"]).unwrap_or_default();
+    if current.contains(PROGID) {
+        run(&["delete", &key, "/ve", "/f"])?;
+        changed = true;
+    }
+    // 挂在扩展名键里的命令行也要撤——只清默认值，它照样会把文件抢过去。
+    if run(&["delete", &format!(r"{key}\shell\open\command"), "/f"]).is_ok() {
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// 把危险扩展名里被占掉的默认值还回去。历史版本（`--associate`）可能给它们
+/// 写过默认值，一旦 `.bat` 被指向编辑器，双击就没法执行脚本了。
+pub fn release_risky() -> Vec<String> {
+    let mut released = Vec::new();
+    for ext in RISKY {
+        if matches!(release_extension(ext), Ok(true)) {
+            released.push((*ext).to_string());
+        }
+    }
+    if !released.is_empty() {
+        refresh_shell();
+    }
+    released
+}
+
+/// 不建议接管的扩展名：双击它们本来有别的含义（开网页、跑脚本），
+/// 抢过来会让「双击 .bat 应该执行」和「双击 .html 应该开浏览器」断掉。
+pub const RISKY: &[&str] = &[".html", ".htm", ".sh", ".bat", ".cmd", ".ps1"];
+
+/// 一次接管的结果。
+#[derive(Debug, Default, Clone)]
+pub struct TakeOver {
+    pub ok: Vec<String>,
+    pub failed: Vec<(String, String)>,
+}
+
+impl TakeOver {
+    pub fn summary(&self) -> String {
+        let mut text = format!("已接管 {} 个扩展名", self.ok.len());
+        if !self.failed.is_empty() {
+            let names: Vec<&str> = self.failed.iter().map(|(ext, _)| ext.as_str()).collect();
+            text.push_str(&format!(
+                "，{} 个失败（{}）",
+                self.failed.len(),
+                names.join(" ")
+            ));
+        }
+        text
+    }
+}
+
+/// 规整扩展名：补点、拒绝路径符号。
+fn normalize_ext(ext: &str) -> Result<String, String> {
     let ext = if ext.starts_with('.') {
         ext.to_string()
     } else {
@@ -347,13 +438,118 @@ pub fn associate_extension(ext: &str) -> Result<(), String> {
     if ext.len() < 2 || ext.contains('\\') || ext.contains('/') {
         return Err(format!("无效扩展名：{ext}"));
     }
-    let key = format!("HKEY_CURRENT_USER\\Software\\Classes\\{ext}");
-    let mut s = header();
-    s.push_str(&format!("[{key}]\r\n@=\"{PROGID}\"\r\n\r\n"));
-    s.push_str(&format!(
-        "[{key}\\OpenWithProgids]\r\n\"{PROGID}\"=hex(0):\r\n"
-    ));
-    import(&s)
+    Ok(ext)
+}
+
+/// 让某个扩展名双击时落到 RustOpen。
+///
+/// 四层都要写，缺任何一层都会有一批扩展名「双击没反应」：
+/// 1. 删 `FileExts\.ext\UserChoice` / `UserChoiceLatest`——Win8 以后它们优先级
+///    最高，只要在，`HKCU\Software\Classes\.ext` 就被完全盖住。
+/// 2. 写 `HKCU\Software\Classes\.ext` 默认值 = `RustOpen.Document`。
+/// 3. 直接在 `.ext` 键里挂 `shell\open\command`——对本机 HKLM 没有登记的
+///    扩展名（`.rs`、`.toml`、`.conf` …），Windows 会忽略第 2 步那条「默认值
+///    → ProgID」的间接引用，只有键内的命令行才被采纳。
+/// 4. 把 `FileExts\.ext\OpenWithList` 的 MRU 指到 `rustopen.exe`。
+///    这是 `.log`/`.ini`/`.csv` 归属别的程序（或归属 AppX 记事本）之后，
+///    资源管理器记住的「上次用它打开」——它的优先级高于第 2、3 步。实测只做
+///    1~3 时 `AssocQueryString` 明明返回 rustopen.exe，双击却仍然弹
+///    「选取应用」或开记事本；补上第 4 步立刻生效。
+pub fn take_over_extension(ext: &str) -> Result<(), String> {
+    let ext = normalize_ext(ext)?;
+    let key = format!(r"HKCU\Software\Classes\{ext}");
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位自身：{e}"))?;
+    run(&["add", &key, "/ve", "/d", PROGID, "/f"])?;
+    let command = format!("\"{}\" \"%1\"", exe.to_string_lossy());
+    run(&[
+        "add",
+        &format!(r"{key}\shell\open\command"),
+        "/ve",
+        "/d",
+        &command,
+        "/f",
+    ])?;
+    let exts_key = format!(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}"
+    );
+    for choice in ["UserChoice", "UserChoiceLatest"] {
+        let _ = run(&["delete", &format!(r"{exts_key}\{choice}"), "/f"]);
+    }
+    let open_with = format!(r"{key}\OpenWithProgids");
+    let _ = run(&["add", &open_with, "/v", PROGID, "/t", "REG_NONE", "/f"]);
+
+    // 第 4 层：资源管理器自己的「上次使用」记录。
+    let list_key = format!(r"{exts_key}\OpenWithList");
+    let _ = run(&["add", &list_key, "/v", "a", "/d", &exe_file_name(), "/f"]);
+    let _ = run(&["add", &list_key, "/v", "MRUList", "/d", "a", "/f"]);
+    let _ = run(&[
+        "add",
+        &format!(r"{exts_key}\OpenWithProgids"),
+        "/v",
+        PROGID,
+        "/t",
+        "REG_NONE",
+        "/f",
+    ]);
+    Ok(())
+}
+
+/// 批量接管。返回成功与失败的清单，调用方负责提示。
+pub fn take_over(exts: &[&str]) -> TakeOver {
+    let mut report = TakeOver::default();
+    for ext in exts {
+        match take_over_extension(ext) {
+            Ok(()) => report.ok.push(ext.to_string()),
+            Err(err) => report.failed.push((ext.to_string(), err)),
+        }
+    }
+    refresh_shell();
+    report
+}
+
+/// 让资源管理器立刻刷新图标与双击行为，不然要等下一次登录。
+fn refresh_shell() {
+    #[cfg(windows)]
+    unsafe {
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED,
+            SHCNF_IDLIST,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+    }
+}
+
+/// 统计：多少个声明过的扩展名当前真的指向自己。
+pub fn own_count() -> (usize, usize) {
+    let own = SUPPORTED
+        .iter()
+        .filter(|ext| default_handler(ext).map(|exe| is_own_exe(&exe)).unwrap_or(false))
+        .count();
+    (own, SUPPORTED.len())
+}
+
+/// 声明了、也没被列入 `RISKY`，但系统仍不给我们的扩展名。
+///
+/// 典型是 `.log` / `.ini`：Windows 把它们归在「文本」类别下，由记事本这类
+/// 系统应用占着，`HKCU` 里写什么默认值和命令行都会被 AppResolver 忽略，
+/// 只能在「打开方式 → 选择其他应用 → 始终使用」里手动指定一次。
+pub fn stuck_extensions() -> Vec<String> {
+    SUPPORTED
+        .iter()
+        .filter(|ext| !RISKY.contains(ext))
+        .filter(|ext| !default_handler(ext).map(|exe| is_own_exe(&exe)).unwrap_or(false))
+        .map(|ext| (*ext).to_string())
+        .collect()
+}
+
+/// 逐个扩展名报当前默认程序，设置页用来显示明细。
+#[allow(dead_code)]
+pub fn default_targets() -> Vec<(String, Option<PathBuf>)> {
+    SUPPORTED
+        .iter()
+        .map(|ext| ((*ext).to_string(), default_handler(ext)))
+        .collect()
 }
 
 /// 读取右键项里登记的命令行。
@@ -595,6 +791,16 @@ const ASSOCF_NONE: u32 = 0;
 const ASSOCSTR_EXECUTABLE: u32 = 2;
 #[cfg(windows)]
 const S_OK: i32 = 0;
+#[cfg(windows)]
+const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+#[cfg(windows)]
+const SHCNF_IDLIST: u32 = 0;
+
+#[cfg(windows)]
+#[link(name = "shell32")]
+extern "system" {
+    fn SHChangeNotify(event: i32, flags: u32, item1: *const c_void, item2: *const c_void);
+}
 
 #[cfg(windows)]
 #[link(name = "shlwapi")]
@@ -647,6 +853,51 @@ extern "system" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 接管是照着 SUPPORTED 迭代的，RISKY 里若写了没声明过的扩展名，
+    /// 那条排除规则就是死的，用户点「设为默认」时也看不出异常。
+    #[test]
+    fn risky_extensions_are_declared() {
+        for ext in RISKY {
+            assert!(SUPPORTED.contains(ext), "{ext} 不在 SUPPORTED 里");
+        }
+        assert!(RISKY.len() < SUPPORTED.len(), "不能把全部都划成危险项");
+    }
+
+    /// `.bat` 的默认值一旦指向编辑器，双击脚本就不再执行了——危险扩展名
+    /// 只能进「打开方式」列表，不能写默认值。
+    #[test]
+    fn associate_text_skips_default_value_for_risky_extensions() {
+        let risky = associate_reg_text(".bat").unwrap();
+        assert!(
+            !risky.contains(".bat]\r\n@=\""),
+            "危险扩展名不该写默认值：{risky}"
+        );
+        assert!(risky.contains(r"OpenWithProgids]"), "{risky}");
+        let safe = associate_reg_text(".md").unwrap();
+        assert!(safe.contains(&format!("@=\"{PROGID}\"")), "{safe}");
+    }
+
+    #[test]
+    fn normalize_ext_adds_dot_and_rejects_paths() {
+        assert_eq!(normalize_ext("md").unwrap(), ".md");
+        assert_eq!(normalize_ext(".md").unwrap(), ".md");
+        assert!(normalize_ext("a/b").is_err());
+        assert!(normalize_ext("a\\b").is_err());
+        assert!(normalize_ext("").is_err());
+    }
+
+    #[test]
+    fn take_over_summary_counts_both_sides() {
+        let report = TakeOver {
+            ok: vec![".md".to_string(), ".txt".to_string()],
+            failed: vec![(".rs".to_string(), "权限不足".to_string())],
+        };
+        let text = report.summary();
+        assert!(text.contains("已接管 2 个"), "{text}");
+        assert!(text.contains("1 个失败"), "{text}");
+        assert!(text.contains(".rs"), "{text}");
+    }
 
     #[test]
     fn reg_text_covers_every_component() {

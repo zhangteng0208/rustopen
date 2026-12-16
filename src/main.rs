@@ -5,6 +5,7 @@
 //! 用 GPUI Kit 原生绘制：tree-sitter 高亮、代码折叠、Markdown 渲染、图片预览，
 //! 以及可调的字体 / 配色 / 主题设置。
 
+mod api;
 mod codetheme;
 mod console;
 mod folder;
@@ -23,8 +24,10 @@ mod session;
 mod settings;
 mod shellmenu;
 mod single_instance;
+mod sm4;
 mod ui;
 mod update;
+mod wake;
 
 use std::path::PathBuf;
 
