@@ -20,6 +20,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::text::markdown;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Size;
 use gpui_kit::component::{ActiveTheme, Icon, IndexPath, Sizable, Theme, ThemeMode};
 use gpui_kit::assets::IconName;
@@ -39,6 +40,11 @@ use crate::session::Session;
 use crate::settings::{CodeTheme, ImageBackdrop, Settings, UiTheme};
 use crate::single_instance::Instance;
 use crate::update;
+
+/// 标签条单行高度；标签变多时整条自动增行，不再横向滚动。
+const TAB_ROW_HEIGHT: f32 = 34.0;
+/// 单个标签的最大宽度，避免长文件名把一行占满；超出部分省略，悬停看完整路径。
+const TAB_MAX_WIDTH: f32 = 240.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum DocKind {
@@ -256,6 +262,8 @@ pub struct RustOpenApp {
     /// 图片 / PDF 视图的可视区尺寸，render 时更新，用于滚动范围与「适应」计算。
     viewport_w: f32,
     viewport_h: f32,
+    /// 标签条实际高度（含多行换行与底边框），由布局回写，供内容区扣减。
+    tabs_height: f32,
     /// 正在等待结果的文件对话框（后台线程 + 通道）。
     dialog: Option<(DialogKind, std::sync::mpsc::Receiver<Option<PathBuf>>)>,
     /// 本窗口的原生句柄，render 时记录；系统对话框用它做 owner，才不会开到窗口后面。
@@ -379,6 +387,7 @@ impl RustOpenApp {
             pdf_jobs: Vec::new(),
             viewport_w: 0.0,
             viewport_h: 0.0,
+            tabs_height: TAB_ROW_HEIGHT,
             dialog: None,
             hwnd: 0,
             pending_actions: Vec::new(),
@@ -3130,9 +3139,15 @@ impl RustOpenApp {
             .into_any_element()
     }
 
-    fn tabs(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+    fn tabs(
+        &mut self,
+        entity: &Entity<Self>,
+        available_width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
         let accent = theme.colors.accent;
+        let max_tab_width = (available_width - 16.0).clamp(96.0, TAB_MAX_WIDTH);
         let tabs = self
             .docs
             .iter()
@@ -3143,13 +3158,19 @@ impl RustOpenApp {
                 let middle_entity = entity.clone();
                 let pick_entity = entity.clone();
                 let label = doc.display_name();
+                let tooltip = doc
+                    .path
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| doc.title.clone());
                 div()
                     .id(("tab", index))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .h(px(34.0))
+                    .h(px(TAB_ROW_HEIGHT))
                     .px_3()
+                    .max_w(px(max_tab_width))
                     .flex_shrink_0()
                     .cursor_pointer()
                     // 2px 顶部指示条：活动标签唯一的强调，不加边框。
@@ -3168,6 +3189,7 @@ impl RustOpenApp {
                             .text_color(theme.colors.tab_foreground)
                     })
                     .hover(|style| style.bg(theme.colors.list_hover))
+                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                     .on_click(move |_, _, cx| {
                         pick_entity.update(cx, |app, cx| {
                             app.active = index;
@@ -3183,7 +3205,15 @@ impl RustOpenApp {
                     .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
                         middle_entity.update(cx, |app, cx| app.request_close_tab(index, cx));
                     })
-                    .child(div().text_sm().child(label))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_sm()
+                            .child(label),
+                    )
                     .child(
                         div()
                             .id(("tab-close", index))
@@ -3209,14 +3239,43 @@ impl RustOpenApp {
             })
             .collect::<Vec<_>>();
 
+        let measured_entity = entity.downgrade();
         div()
             .flex()
-            .items_end()
-            .h(px(34.0))
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .min_h(px(TAB_ROW_HEIGHT))
+            .flex_shrink_0()
             .bg(theme.colors.tab_bar)
             .border_b_1()
             .border_color(theme.colors.border)
-            .overflow_x_scrollbar()
+            .on_children_prepainted(move |bounds, window, _cx| {
+                let measured = if bounds.is_empty() {
+                    TAB_ROW_HEIGHT
+                } else {
+                    let top = bounds
+                        .iter()
+                        .map(|b| f32::from(b.origin.y))
+                        .fold(f32::INFINITY, f32::min);
+                    let bottom = bounds
+                        .iter()
+                        .map(|b| f32::from(b.origin.y) + f32::from(b.size.height))
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    bottom - top + 1.0
+                };
+                let weak = measured_entity.clone();
+                // prepaint 阶段不直接改状态：下一帧回写高度，变化时再触发一次布局。
+                window.on_next_frame(move |_, cx| {
+                    weak.update(cx, |app, cx| {
+                        if (app.tabs_height - measured).abs() > 0.5 {
+                            app.tabs_height = measured;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                });
+            })
             .children(tabs)
             .into_any_element()
     }
@@ -5378,7 +5437,8 @@ impl Render for RustOpenApp {
 
         // 记录内容区可视尺寸：图片 / PDF 的滚动范围与「适应」都靠它。
         let viewport = window.viewport_size();
-        let mut vw = f32::from(viewport.width) - 24.0;
+        let window_width = f32::from(viewport.width);
+        let mut vw = window_width - 24.0;
         if self.folder.is_some() {
             vw -= 280.0;
         }
@@ -5386,7 +5446,7 @@ impl Render for RustOpenApp {
             vw -= 220.0;
         }
         self.viewport_w = vw.max(160.0);
-        self.viewport_h = (f32::from(viewport.height) - 32.0 - 34.0 - 26.0).max(160.0);
+        self.viewport_h = (f32::from(viewport.height) - 32.0 - self.tabs_height - 26.0).max(160.0);
 
         let body: AnyElement = if self.docs.is_empty() {
             div()
@@ -5495,7 +5555,7 @@ impl Render for RustOpenApp {
                 }
             })
             .child(self.menu_bar(&entity, cx))
-            .child(self.tabs(&entity, cx))
+            .child(self.tabs(&entity, window_width, cx))
             .child(
                 div()
                     .relative()
@@ -6264,11 +6324,6 @@ mod language_tests {
         assert_eq!(close_action(true, false), CloseAction::Quit);
     }
 }
-
-
-
-
-
 
 
 
