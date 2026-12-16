@@ -39,8 +39,14 @@ impl SearchState {
 
     /// 重新计算匹配。查询为空时清空状态，不报错。
     pub fn refresh(&mut self, hay: &str) {
-        self.matches = find_all(hay, &self.query, self.case_sensitive, self.whole_word);
-        self.truncated = self.matches.len() >= MAX_MATCHES;
+        let (matches, more) = find_all_with_truncation(
+            hay,
+            &self.query,
+            self.case_sensitive,
+            self.whole_word,
+        );
+        self.matches = matches;
+        self.truncated = more;
         if self.matches.is_empty() {
             self.current = 0;
             self.status = if self.query.is_empty() {
@@ -93,15 +99,39 @@ impl SearchState {
         Some(out)
     }
 
-    /// 全部替换；返回新文本和替换次数。
-    pub fn replace_all(&mut self, hay: &str) -> Option<(String, usize)> {
+    /// 全部替换；匹配被安全上限截断时返回 `Err(已显示数量)`，此时原文不变。
+    pub fn replace_all(&mut self, hay: &str) -> Result<Option<(String, usize)>, usize> {
         if self.matches.is_empty() {
+            return Ok(None);
+        }
+        if self.truncated {
+            return Err(self.matches.len());
+        }
+        let (out, count) = self.rewrite_matches(hay, &self.matches);
+        self.refresh(&out);
+        Ok(Some((out, count)))
+    }
+
+    /// 用户明确确认后扫描全部匹配（不受预览上限影响），一次完成替换。
+    pub fn replace_all_confirmed(&mut self, hay: &str) -> Option<(String, usize)> {
+        let all = find_all_complete(hay, &self.query, self.case_sensitive, self.whole_word);
+        if all.is_empty() {
             return None;
         }
+        let (out, count) = self.rewrite_matches(hay, &all);
+        self.refresh(&out);
+        Some((out, count))
+    }
+
+    fn rewrite_matches(&self, hay: &str, ranges: &[Range<usize>]) -> (String, usize) {
         let mut out = String::with_capacity(hay.len());
+        if self.replacement.len() > self.query.len() {
+            let extra = (self.replacement.len() - self.query.len()).saturating_mul(ranges.len());
+            out.reserve(extra);
+        }
         let mut cursor = 0;
         let mut count = 0;
-        for range in &self.matches {
+        for range in ranges {
             // `find_all` 已保证区间不重叠；这里再挡一次，避免任何来源的
             // 逆序区间让 `hay[cursor..range.start]` 直接 panic。
             if range.start < cursor || range.end > hay.len() {
@@ -113,8 +143,7 @@ impl SearchState {
             count += 1;
         }
         out.push_str(&hay[cursor..]);
-        self.refresh(&out);
-        Some((out, count))
+        (out, count)
     }
 }
 
@@ -126,21 +155,30 @@ impl SearchState {
 /// 返回的区间**互不重叠**：命中一次后从该次匹配的末尾继续扫描，
 /// 因此 `"aaa"` 搜 `"aa"` 只得到 `0..2` 一个结果（旧实现会给出
 /// `0..2` 与 `1..3`，随后 `replace_all` 拼接待会 panic）。
+#[allow(dead_code)]
 pub fn find_all(
     hay: &str,
     needle: &str,
     case_sensitive: bool,
     whole_word: bool,
 ) -> Vec<Range<usize>> {
+    find_all_with_truncation(hay, needle, case_sensitive, whole_word).0
+}
+
+/// 与 [`find_all`] 相同，同时返回是否存在第 `MAX_MATCHES + 1` 个命中。
+fn find_all_with_truncation(
+    hay: &str,
+    needle: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> (Vec<Range<usize>>, bool) {
     let mut out = Vec::new();
+    let mut truncated = false;
     if needle.is_empty() || hay.is_empty() || needle.len() > hay.len() {
-        return out;
+        return (out, false);
     }
     let mut resume_at = 0;
     for (offset, _) in hay.char_indices() {
-        if out.len() >= MAX_MATCHES {
-            break;
-        }
         if offset < resume_at {
             continue;
         }
@@ -160,8 +198,45 @@ pub fn find_all(
         if whole_word && !is_word_boundary(hay, offset, end) {
             continue;
         }
+        if out.len() >= MAX_MATCHES {
+            truncated = true;
+            break;
+        }
         out.push(offset..end);
         resume_at = end;
+    }
+    (out, truncated)
+}
+
+fn find_all_complete(
+    hay: &str,
+    needle: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    if needle.is_empty() || hay.is_empty() || needle.len() > hay.len() {
+        return out;
+    }
+    let mut resume_at = 0;
+    for (offset, _) in hay.char_indices() {
+        if offset < resume_at {
+            continue;
+        }
+        let end = offset + needle.len();
+        if end > hay.len() || !hay.is_char_boundary(end) {
+            continue;
+        }
+        let candidate = &hay[offset..end];
+        let hit = if case_sensitive {
+            candidate == needle
+        } else {
+            candidate.eq_ignore_ascii_case(needle)
+        };
+        if hit && (!whole_word || is_word_boundary(hay, offset, end)) {
+            out.push(offset..end);
+            resume_at = end;
+        }
     }
     out
 }
@@ -248,7 +323,7 @@ mod tests {
         state.query = "x".into();
         state.replacement = "yy".into();
         state.refresh("x-x-x");
-        let (out, count) = state.replace_all("x-x-x").unwrap();
+        let (out, count) = state.replace_all("x-x-x").unwrap().unwrap();
         assert_eq!(out, "yy-yy-yy");
         assert_eq!(count, 3);
         assert!(state.matches.is_empty());
@@ -277,7 +352,7 @@ mod tests {
         state.query = "aa".into();
         state.replacement = "b".into();
         state.refresh("aaa");
-        let (out, count) = state.replace_all("aaa").unwrap();
+        let (out, count) = state.replace_all("aaa").unwrap().unwrap();
         assert_eq!(out, "ba");
         assert_eq!(count, 1);
     }
@@ -290,7 +365,7 @@ mod tests {
         state.replacement = "X".into();
         state.refresh("abababa");
         assert_eq!(state.matches, vec![0..3, 4..7]);
-        let (out, count) = state.replace_all("abababa").unwrap();
+        let (out, count) = state.replace_all("abababa").unwrap().unwrap();
         assert_eq!(out, "XbX");
         assert_eq!(count, 2);
     }
@@ -304,5 +379,40 @@ mod tests {
         assert_eq!(state.matches.len(), MAX_MATCHES);
         assert!(state.truncated);
         assert!(state.status.ends_with('+'), "状态栏应提示还有更多：{}", state.status);
+    }
+}
+
+#[cfg(test)]
+mod replacement_guard_tests {
+    use super::*;
+
+    #[test]
+    fn exact_limit_is_not_marked_truncated() {
+        let mut state = SearchState::default();
+        state.query = "a".into();
+        state.replacement = "b".into();
+        let exact = "a".repeat(MAX_MATCHES);
+        state.refresh(&exact);
+        assert!(!state.truncated);
+        let (out, count) = state.replace_all(&exact).unwrap().unwrap();
+        assert_eq!(count, MAX_MATCHES);
+        assert!(!out.contains('a'));
+    }
+
+    #[test]
+    fn truncated_replace_is_blocked_and_confirmed_path_is_complete() {
+        let hay = "a".repeat(MAX_MATCHES + 37);
+        let mut state = SearchState::default();
+        state.query = "a".into();
+        state.replacement = "bb".into();
+        state.refresh(&hay);
+        assert!(state.truncated);
+        assert_eq!(state.replace_all(&hay), Err(MAX_MATCHES));
+        // 被拒绝的预览路径不能修改状态，也不能悄悄产出部分结果。
+        assert_eq!(state.matches.len(), MAX_MATCHES);
+        let (out, count) = state.replace_all_confirmed(&hay).unwrap();
+        assert_eq!(count, MAX_MATCHES + 37);
+        assert_eq!(out.len(), (MAX_MATCHES + 37) * 2);
+        assert!(!out.contains('a'));
     }
 }

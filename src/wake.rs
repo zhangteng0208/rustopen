@@ -18,7 +18,7 @@ pub fn bring_to_front(hwnd: isize) {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
-        SetForegroundWindow, ShowWindowAsync, SW_RESTORE,
+        IsWindowVisible, SetForegroundWindow, ShowWindowAsync, SW_RESTORE, SW_SHOW,
     };
 
     if hwnd == 0 {
@@ -32,6 +32,9 @@ pub fn bring_to_front(hwnd: isize) {
         // 最小化时 gpui 不出帧，队列会一直躺着，所以必须先还原。
         if IsIconic(handle).as_bool() {
             let _ = ShowWindowAsync(handle, SW_RESTORE);
+        }
+        if !IsWindowVisible(handle).as_bool() {
+            let _ = ShowWindowAsync(handle, SW_SHOW);
         }
 
         let foreground = GetForegroundWindow();
@@ -71,5 +74,41 @@ pub fn bring_to_front_async(hwnd: isize) {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(30));
         bring_to_front(hwnd);
+    });
+}
+
+/// 托盘菜单的「显示/隐藏」：隐藏时保留标签、编辑历史和热键；再次点击重新显示。
+#[cfg(windows)]
+fn toggle_from_tray(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, IsWindow, IsWindowVisible, ShowWindowAsync, SW_HIDE,
+    };
+    if hwnd == 0 {
+        return;
+    }
+    let handle = HWND(hwnd as *mut core::ffi::c_void);
+    unsafe {
+        if !IsWindow(Some(handle)).as_bool() {
+            return;
+        }
+        if IsWindowVisible(handle).as_bool() && !IsIconic(handle).as_bool() {
+            let _ = ShowWindowAsync(handle, SW_HIDE);
+        } else {
+            bring_to_front(hwnd);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn toggle_from_tray(_hwnd: isize) {}
+
+pub fn toggle_window_async(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        toggle_from_tray(hwnd);
     });
 }

@@ -230,6 +230,8 @@ pub struct Settings {
     /// 关窗即退出会让「选中文件按热键打开」在没有窗口时全部失效，
     /// 所以默认开启。真正的退出走菜单「退出」/ Ctrl+Q。
     pub run_in_background: bool,
+    /// 用户已经选择过「关闭窗口」的默认行为；首次关闭时给一次可记住的选择。
+    pub tray_close_ack: bool,
     /// 额外字体目录：启动时把目录里的 .ttf/.otf 交给 GPUI 字体库，
     /// 用于那些没有装进系统的字体（例如 Maple Mono NF CN）。
     pub font_dir: String,
@@ -264,6 +266,7 @@ impl Default for Settings {
             last_dir: String::new(),
             hotkey: String::new(),
             run_in_background: true,
+            tray_close_ack: false,
             font_dir: String::new(),
             update_source: String::new(),
             update_on_start: false,
@@ -944,4 +947,3 @@ mod tests {
         );
     }
 }
-

@@ -6,6 +6,7 @@
 //! 以及可调的字体 / 配色 / 主题设置。
 
 mod codetheme;
+mod commands;
 mod console;
 mod fileicon;
 mod folder;
@@ -26,7 +27,9 @@ mod shellmenu;
 mod single_instance;
 mod ui;
 mod update;
+mod tray;
 mod wake;
+mod workspace;
 
 use std::path::PathBuf;
 
@@ -307,6 +310,3 @@ fn main() {
         }
     });
 }
-
-
-

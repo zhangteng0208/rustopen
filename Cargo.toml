@@ -1,6 +1,6 @@
 [package]
 name = "rustopen"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 description = "RustOpen - open any everyday text, code, config or Markdown file in one fast native Windows window"
 license = "MIT"
@@ -57,6 +57,7 @@ windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_System_Ole",
+    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -73,4 +74,3 @@ embed-resource = "3"
 opt-level = 2
 lto = "thin"
 strip = true
-

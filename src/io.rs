@@ -337,6 +337,41 @@ pub fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// 本文档上次读/写时的磁盘快照。仅比较 mtime 会漏掉同一时间粒度内的覆盖，
+/// 所以同时核对长度与内容指纹；该值只用于乐观并发检查，不承担密码学用途。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskStamp {
+    pub modified: Option<SystemTime>,
+    pub len: u64,
+    pub hash: u64,
+}
+
+impl DiskStamp {
+    pub fn read(path: &Path) -> Option<Self> {
+        let bytes = fs::read(path).ok()?;
+        let modified = fs::metadata(path).and_then(|m| m.modified()).ok();
+        Some(Self::from_bytes(&bytes, modified))
+    }
+
+    pub fn from_bytes(bytes: &[u8], modified: Option<SystemTime>) -> Self {
+        // FNV-1a 64-bit：不引入依赖，且能识别同长度、同时间戳的内容变化。
+        let mut hash = 0xcbf29ce484222325u64;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        Self {
+            modified,
+            len: bytes.len() as u64,
+            hash,
+        }
+    }
+
+    pub fn still_matches(&self, path: &Path) -> bool {
+        Self::read(path).is_some_and(|current| current == *self)
+    }
+}
+
 pub fn file_size(path: &Path) -> u64 {
     fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }

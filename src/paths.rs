@@ -26,6 +26,14 @@ pub fn log_path() -> PathBuf {
     data_dir().join("rustopen.log")
 }
 
+pub fn reading_path() -> PathBuf {
+    data_dir().join("reading.json")
+}
+
+pub fn recovery_path() -> PathBuf {
+    data_dir().join("recovery.json")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

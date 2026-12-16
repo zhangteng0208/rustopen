@@ -32,6 +32,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::codetheme;
+use crate::commands;
 use crate::fmt;
 use crate::folder::FolderTree;
 use crate::fonts;
@@ -44,6 +45,7 @@ use crate::session::Session;
 use crate::settings::{CodeTheme, ImageBackdrop, Settings, UiTheme};
 use crate::single_instance::Instance;
 use crate::update;
+use crate::workspace::{self, ReadingStore, RecoveryStore};
 
 /// 标签始终排成一行；放不下时横向滚动，把全部空间留给标签。
 const TAB_ROW_HEIGHT: f32 = 34.0;
@@ -127,6 +129,22 @@ enum PendingAction {
     SaveAsTo(usize, PathBuf),
 }
 
+#[derive(Clone)]
+enum PaletteEntry {
+    Command(usize),
+    Tab(usize),
+    File(PathBuf),
+    Outline(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaletteMode {
+    Commands,
+    QuickOpen,
+    Goto,
+    Outline,
+}
+
 /// Markdown 预览交给渲染器的文本。路径改写与解析都只在文档内容或基目录变化时发生。
 struct PreviewCache {
     source: SharedString,
@@ -144,6 +162,8 @@ struct Doc {
     editor: Option<Entity<EditorState>>,
     /// 编辑器的文本快照。`SharedString` 克隆是 O(1)，避免每次按键整篇复制。
     text: SharedString,
+    /// 上次成功读/写磁盘时的文本。撤销回这一份内容后自动恢复“未修改”。
+    clean_text: SharedString,
     dirty: bool,
     encoding: Encoding,
     eol: Eol,
@@ -151,6 +171,8 @@ struct Doc {
     /// 磁盘上的文件比内存里的新（外部修改）。
     stale: bool,
     zoom: f32,
+    /// 离开标签时记住的逻辑选区；切回来只恢复选择，不重新解析文件。
+    selection: std::ops::Range<usize>,
     /// 图片 / PDF 视图自己维护的滚动偏移（gpui-component 的 Scrollable 不处理滚轮）。
     scroll_x: f32,
     scroll_y: f32,
@@ -164,6 +186,10 @@ struct Doc {
     outline: Vec<OutlineItem>,
     preview: Option<PreviewCache>,
     mtime: Option<SystemTime>,
+    /// 乐观并发基线：保存前磁盘仍等于这份快照才允许覆盖。
+    disk_stamp: Option<io::DiskStamp>,
+    /// 未保存快照的稳定标识；已命名文件使用 `file:<key>`，未命名用随机代编号。
+    recovery_id: String,
     /// 查找命中的底色块。跟着 editor 走：编辑器被重建后集合失效，必须置回
     /// `None` 让下次查找重新创建。
     find_marks: Option<RangeDecorationCollection>,
@@ -251,6 +277,13 @@ pub struct RustOpenApp {
     /// 查找/替换用 1 行 Editor：走 gpui-base 的输入管线，IME 中文才进得来。
     find_query_input: Entity<EditorState>,
     find_replace_input: Entity<EditorState>,
+    /// 命令与已打开标签的统一入口；中文输入走同一套 Editor 管线。
+    command_input: Entity<EditorState>,
+    palette_open: bool,
+    palette_query: String,
+    palette_selected: usize,
+    palette_confirm: bool,
+    palette_mode: PaletteMode,
     outline_open: bool,
     pending_close: bool,
     pending_close_tab: Option<usize>,
@@ -268,6 +301,10 @@ pub struct RustOpenApp {
     /// 左侧目录树；Some 时才显示。
     folder: Option<FolderTree>,
     folder_scroll: VirtualListScrollHandle,
+    folder_input: Entity<EditorState>,
+    folder_scan: Option<Receiver<FolderTree>>,
+    folder_width: f32,
+    folder_keyboard: bool,
     /// 后台 PDF 渲染任务：(文档 key, 结果通道)。
     pdf_jobs: Vec<(
         String,
@@ -308,6 +345,26 @@ pub struct RustOpenApp {
     update_latest: String,
     /// 上次「启动时检查」的时刻，避免每 tick 都发请求。
     last_update_check: Instant,
+    /// 保存撞到外部修改时等待用户决定：重新载入、另存为或明确覆盖。
+    save_conflict: Option<usize>,
+    /// 全部替换命中安全上限时暂存原文，等待用户明确确认全量扫描。
+    replace_confirm: Option<String>,
+    /// 系统托盘图标；仅在「关闭窗口后留在后台」启用时存在。
+    tray: Option<crate::tray::Tray>,
+    /// 托盘菜单点了退出：下一帧借窗口完成未保存内容的确认。
+    pending_quit_from_tray: bool,
+    tray_tip: String,
+    /// 第一次点击窗口关闭按钮时的后台驻留选择。
+    close_hint: bool,
+    /// 最近访问过、可供 Alt+Left 返回的标签；只保存本次运行期的导航历史。
+    tab_back: Vec<usize>,
+    /// 本次运行的操作反馈；即使浮条消失，也能重新查看最近做了什么、是否失败。
+    activity: std::collections::VecDeque<(Instant, String)>,
+    show_activity: bool,
+    reading: ReadingStore,
+    recovery: RecoveryStore,
+    recovery_dirty: bool,
+    last_recovery_at: Instant,
     _ticker: Task<()>,
 }
 
@@ -352,6 +409,28 @@ impl RustOpenApp {
             );
             state
         });
+        let command_input = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx);
+            state.set_line_number(false, window, cx);
+            state.set_soft_wrap(true, window, cx);
+            state.set_searchable(false, cx);
+            state
+        });
+        let folder_input = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx);
+            state.set_line_number(false, window, cx);
+            state.set_soft_wrap(true, window, cx);
+            state.set_searchable(false, cx);
+            state
+        });
+        let reading = ReadingStore::load();
+        let startup_active = reading.active.clone().or_else(|| {
+            settings
+                .restore_session
+                .then(|| session.open.get(session.active).cloned())
+                .flatten()
+        });
+        let recovery = RecoveryStore::load();
 
         let (hotkey_tx, hotkey_rx) = std::sync::mpsc::channel::<Vec<PathBuf>>();
         let hotkey = if settings.hotkey.is_empty() {
@@ -393,6 +472,12 @@ impl RustOpenApp {
             find: SearchState::default(),
             find_query_input,
             find_replace_input,
+            command_input,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+            palette_confirm: false,
+            palette_mode: PaletteMode::Commands,
             outline_open,
             pending_close: false,
             pending_close_tab: None,
@@ -404,6 +489,10 @@ impl RustOpenApp {
             last_external_check: Instant::now(),
             folder: None,
             folder_scroll: VirtualListScrollHandle::new(),
+            folder_input,
+            folder_scan: None,
+            folder_width: 280.0,
+            folder_keyboard: false,
             pdf_jobs: Vec::new(),
             viewport_w: 0.0,
             viewport_h: 0.0,
@@ -424,6 +513,19 @@ impl RustOpenApp {
             update_staged: None,
             update_latest: String::new(),
             last_update_check: Instant::now(),
+            save_conflict: None,
+            replace_confirm: None,
+            tray: None,
+            pending_quit_from_tray: false,
+            tray_tip: String::new(),
+            close_hint: false,
+            tab_back: Vec::new(),
+            activity: std::collections::VecDeque::new(),
+            show_activity: false,
+            reading,
+            recovery,
+            recovery_dirty: false,
+            last_recovery_at: Instant::now(),
             _ticker: Task::ready(()),
         };
 
@@ -462,6 +564,38 @@ impl RustOpenApp {
         let replace_watch = app.find_replace_input.clone();
         cx.observe(&replace_watch, |app, _, cx| app.sync_find_replacement(cx))
             .detach();
+        let command_input = app.command_input.clone();
+        cx.observe(&command_input, |app, _, cx| {
+            if !app.palette_open {
+                return;
+            }
+            let query = app.command_input.read(cx).value().to_string();
+            if query != app.palette_query {
+                app.palette_query = query;
+                app.palette_selected = 0;
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&command_input, |app, _, event: &InputEvent, cx| {
+            if app.palette_open && matches!(event, InputEvent::PressEnter { .. }) {
+                // 输入管线可能吞掉回车；借用结束后的 render 再执行当前选择。
+                app.palette_confirm = true;
+                cx.notify();
+            }
+        })
+        .detach();
+        let folder_input = app.folder_input.clone();
+        cx.observe(&folder_input, |app, _, cx| {
+            let query = app.folder_input.read(cx).value().to_string();
+            if let Some(folder) = app.folder.as_mut() {
+                if folder.filter != query {
+                    folder.set_filter(&query);
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
 
         if files.is_empty() {
             let restored: Vec<PathBuf> = if app.settings.restore_session {
@@ -489,6 +623,34 @@ impl RustOpenApp {
                 app.new_blank(window, cx);
             }
         }
+        if let Some(path) = startup_active {
+            if let Some(index) = app.docs.iter().position(|doc| {
+                doc.path.as_deref().is_some_and(|open| Self::canonical_key(open) == Self::canonical_key(&path))
+            }) {
+                app.activate_tab(index, false, window, cx);
+            }
+        }
+        let recovered = app.recovery.entries.clone();
+        for entry in recovered.into_iter().rev() {
+            app.new_blank(window, cx);
+            let text = entry.text.clone();
+            if let Some(editor) = app.docs.get(app.active).and_then(|doc| doc.editor.clone()) {
+                editor.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+            }
+            if let Some(doc) = app.docs.get_mut(app.active) {
+                doc.title = format!("恢复 · {}", entry.title);
+                doc.text = SharedString::from(entry.text);
+                doc.clean_text = SharedString::default();
+                doc.dirty = true;
+                doc.recovery_id = entry.id;
+                doc.chars = doc.text.chars().count();
+                doc.lines = doc.text.lines().count().max(1);
+            }
+        }
+        if !app.recovery.entries.is_empty() {
+            app.notify_message(format!("已恢复 {} 份未保存草稿；请确认内容后另存为文件", app.recovery.entries.len()), cx);
+        }
+        app.recovery_dirty = false;
         app.sync_session();
         app.start_ticker(cx);
         app
@@ -853,6 +1015,54 @@ impl RustOpenApp {
     fn tick(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
 
+        if let Some(receiver) = &self.folder_scan {
+            match receiver.try_recv() {
+                Ok(tree) => {
+                    let count = tree.entries.len();
+                    let truncated = tree.truncated();
+                    let mut tree = tree;
+                    tree.set_filter(&self.folder_input.read(cx).value().to_string());
+                    self.folder = Some(tree);
+                    self.folder_scan = None;
+                    self.notify_message(if truncated {
+                        format!("后台目录读取完成：前 {count} 项，已达数量上限，可输入关键字过滤")
+                    } else {
+                        format!("后台目录读取完成：{count} 项；输入过滤，F6 聚焦，F5 刷新")
+                    }, cx);
+                    changed = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.folder_scan = None;
+                    self.notify_message("后台读取目录失败；可重试或换一个目录".to_string(), cx);
+                    changed = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // 托盘线程只传事件；恢复/退出涉及 GPUI 状态时仍回到主线程处理。
+        while let Some(command) = self.tray.as_ref().and_then(|tray| tray.try_recv()) {
+            match command {
+                crate::tray::TrayCommand::ToggleShow => {
+                    crate::wake::toggle_window_async(self.hwnd);
+                }
+                crate::tray::TrayCommand::OpenFile => {
+                    self.wake_window(cx);
+                    self.choose_open(cx);
+                }
+                crate::tray::TrayCommand::Settings => {
+                    self.wake_window(cx);
+                    self.open_settings(cx);
+                }
+                crate::tray::TrayCommand::Quit => {
+                    self.quitting = true;
+                    self.pending_quit_from_tray = true;
+                    self.wake_window(cx);
+                }
+            }
+            changed = true;
+        }
+
         if let Some(instance) = &self.instance {
             for path in instance.take_pending() {
                 self.pending_open.push(path);
@@ -880,9 +1090,11 @@ impl RustOpenApp {
         {
             self.last_autosave = Instant::now();
             for index in 0..self.docs.len() {
-                if self.docs[index].dirty && self.docs[index].path.is_some() {
+                if self.docs[index].dirty
+                    && self.docs[index].path.is_some()
+                    && self.save_conflict != Some(index)
+                {
                     self.save_doc(index, cx);
-                    changed = true;
                 }
             }
         }
@@ -903,6 +1115,11 @@ impl RustOpenApp {
                     changed = true;
                 }
             }
+        }
+
+        // 未保存内容每两秒落一份有界快照；主写入仍在保存命令，恢复副本独立存放。
+        if self.recovery_dirty && self.last_recovery_at.elapsed() >= Duration::from_secs(2) {
+            self.flush_recovery();
         }
 
         if !self.pdf_jobs.is_empty() {
@@ -1118,6 +1335,8 @@ impl RustOpenApp {
         self.apply_theme(window, cx);
         self.sync_editor_options(window, cx);
         self.outline_open = self.settings.outline_open;
+        self.sync_tray();
+        self.refresh_tray_tip();
         cx.notify();
     }
 
@@ -1145,7 +1364,11 @@ impl RustOpenApp {
     }
 
     fn notify_message(&mut self, text: String, cx: &mut Context<Self>) {
-        self.message = text;
+        self.message = text.clone();
+        if self.activity.front().is_none_or(|(_, previous)| previous != &text) {
+            self.activity.push_front((Instant::now(), text));
+            self.activity.truncate(40);
+        }
         self.message_at = Some(Instant::now());
         cx.notify();
     }
@@ -1308,6 +1531,9 @@ impl RustOpenApp {
     }
 
     fn new_blank(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.docs.is_empty() {
+            self.stash_reading(self.active, cx);
+        }
         let lang = "text";
         let editor = self.make_editor("", lang, false, window, cx);
         let title = next_untitled_title(self.docs.iter().map(|d| d.title.as_str()));
@@ -1319,12 +1545,14 @@ impl RustOpenApp {
             lang: lang.to_string(),
             editor: Some(editor.clone()),
             text: SharedString::default(),
+            clean_text: SharedString::default(),
             dirty: false,
             encoding: Encoding::Utf8,
             eol: Eol::Lf,
             read_only: false,
             stale: false,
             zoom: 1.0,
+            selection: 0..0,
             scroll_x: 0.0,
             scroll_y: 0.0,
             pdf_pages: Vec::new(),
@@ -1335,6 +1563,8 @@ impl RustOpenApp {
             outline: Vec::new(),
             preview: None,
             mtime: None,
+            disk_stamp: None,
+            recovery_id: workspace::draft_id(),
             find_marks: None,
             find_ruler: None,
         });
@@ -1353,10 +1583,7 @@ impl RustOpenApp {
             .iter()
             .position(|d| !d.key.is_empty() && d.key == key)
         {
-            self.active = existing;
-            self.reveal_active_tab = true;
-            self.focus_active(window, cx);
-            cx.notify();
+            self.activate_tab(existing, true, window, cx);
             return;
         }
 
@@ -1367,8 +1594,11 @@ impl RustOpenApp {
 
         // 拖进来/命令行给的是目录：当作工作区展开，不占标签。
         if path.is_dir() {
-            self.open_folder(path, cx);
+            self.open_folder(path, window, cx);
             return;
+        }
+        if !self.docs.is_empty() {
+            self.stash_reading(self.active, cx);
         }
 
         let title = path
@@ -1379,6 +1609,7 @@ impl RustOpenApp {
         let mtime = io::modified(path);
 
         if Self::is_pdf(path) {
+            let saved_scroll = self.reading.get(path).map_or(0.0, |spot| spot.scroll_y.max(0.0));
             let (sender, receiver) = std::sync::mpsc::channel();
             let target = path.to_path_buf();
             // WinRT 的 PDF 渲染是同步阻塞的，放后台线程，UI 靠 tick 轮询结果。
@@ -1394,14 +1625,16 @@ impl RustOpenApp {
                 lang,
                 editor: None,
                 text: SharedString::default(),
+                clean_text: SharedString::default(),
                 dirty: false,
                 encoding: Encoding::Utf8,
                 eol: Eol::Lf,
                 read_only: true,
                 stale: false,
                 zoom: 1.0,
+                selection: 0..0,
                 scroll_x: 0.0,
-                scroll_y: 0.0,
+                scroll_y: saved_scroll as f32,
                 image_size: None,
                 pdf_pages: Vec::new(),
                 pdf_note: "正在渲染 PDF…".to_string(),
@@ -1410,11 +1643,15 @@ impl RustOpenApp {
                 outline: Vec::new(),
                 preview: None,
                 mtime,
+                recovery_id: format!("file:{key}"),
+                disk_stamp: io::DiskStamp::read(path),
                 find_marks: None,
                 find_ruler: None,
             });
             self.active = self.docs.len() - 1;
             self.reveal_active_tab = true;
+            self.reading.active = Some(path.to_path_buf());
+            let _ = self.reading.save();
             self.pdf_jobs.push((key, receiver));
             self.session.push_recent(path);
             self.sync_session();
@@ -1424,22 +1661,26 @@ impl RustOpenApp {
 
         if Self::is_image(path) {
             let bytes = std::fs::read(path).unwrap_or_default();
+            let saved_scroll = self.reading.get(path).map_or(0.0, |spot| spot.scroll_y.max(0.0));
             self.docs.push(Doc {
                 path: Some(path.to_path_buf()),
+                recovery_id: format!("file:{key}"),
                 key,
                 title,
                 kind: DocKind::Image,
                 lang,
                 editor: None,
                 text: SharedString::default(),
+                clean_text: SharedString::default(),
                 dirty: false,
                 encoding: Encoding::Utf8,
                 eol: Eol::Lf,
                 read_only: true,
                 stale: false,
                 zoom: 1.0,
+                selection: 0..0,
                 scroll_x: 0.0,
-                scroll_y: 0.0,
+                scroll_y: saved_scroll as f32,
                 pdf_pages: Vec::new(),
                 pdf_note: String::new(),
                 image_size: io::image_dimensions(&bytes),
@@ -1448,11 +1689,14 @@ impl RustOpenApp {
                 outline: Vec::new(),
                 preview: None,
                 mtime,
+                disk_stamp: io::DiskStamp::read(path),
                 find_marks: None,
                 find_ruler: None,
             });
             self.active = self.docs.len() - 1;
             self.reveal_active_tab = true;
+            self.reading.active = Some(path.to_path_buf());
+            let _ = self.reading.save();
             self.session.push_recent(path);
             self.sync_session();
             self.notify_message(format!("图片预览：{}", path.display()), cx);
@@ -1508,18 +1752,21 @@ impl RustOpenApp {
 
         self.docs.push(Doc {
             path: Some(path.to_path_buf()),
+            recovery_id: format!("file:{key}"),
             key,
             title,
             kind,
             lang,
             editor: Some(editor.clone()),
-            text: SharedString::from(decoded.text),
+            text: SharedString::from(decoded.text.clone()),
+            clean_text: SharedString::from(decoded.text),
             dirty: false,
             encoding: decoded.encoding,
             eol: decoded.eol,
             read_only,
             stale: false,
             zoom: 1.0,
+            selection: 0..0,
             scroll_x: 0.0,
             scroll_y: 0.0,
             pdf_pages: Vec::new(),
@@ -1530,9 +1777,23 @@ impl RustOpenApp {
             outline,
             preview: None,
             mtime,
+            disk_stamp: io::DiskStamp::read(path),
             find_marks: None,
             find_ruler: None,
         });
+        if let Some(spot) = self.reading.get(path).cloned() {
+            let cursor = workspace::clamp_cursor(&self.docs[self.docs.len() - 1].text, spot.cursor);
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(cursor..cursor, cx);
+                state.set_scroll_y_f64(spot.scroll_y.max(0.0), cx);
+            });
+            if let Some(doc) = self.docs.last_mut() {
+                doc.selection = cursor..cursor;
+                doc.scroll_y = spot.scroll_y.max(0.0) as f32;
+            }
+        }
+        self.reading.active = Some(path.to_path_buf());
+        let _ = self.reading.save();
         self.active = self.docs.len() - 1;
         self.reveal_active_tab = true;
         self.session.push_recent(path);
@@ -1580,14 +1841,16 @@ impl RustOpenApp {
         let chars = snapshot.chars().count();
         let lines = snapshot.lines().count().max(1);
         let doc = &mut self.docs[index];
+        // Ctrl+Z 撤销回上次保存的内容后，文档应重新变成“未修改”。
+        doc.dirty = snapshot != doc.clean_text;
         doc.text = snapshot;
-        doc.dirty = true;
         doc.chars = chars;
         doc.lines = lines;
         if self.outline_open {
             let lang = doc.lang.clone();
             doc.outline = outline::outline_for(&lang, &doc.text);
         }
+        self.recovery_dirty = true;
         if self.find.open {
             let hay = self.docs[index].text.to_string();
             self.find.refresh(&hay);
@@ -1599,6 +1862,10 @@ impl RustOpenApp {
 
     /// 把当前标签写回磁盘。返回是否真的写成功。
     fn save_doc(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        self.save_doc_checked(index, false, cx)
+    }
+
+    fn save_doc_checked(&mut self, index: usize, force: bool, cx: &mut Context<Self>) -> bool {
         let Some(doc) = self.docs.get(index) else {
             return false;
         };
@@ -1617,6 +1884,23 @@ impl RustOpenApp {
             self.notify_message("尚未选择保存位置：请用「另存为」".to_string(), cx);
             return false;
         };
+        if !force {
+            if self.save_conflict == Some(index) {
+                return false;
+            }
+            if doc
+                .disk_stamp
+                .is_some_and(|baseline| !baseline.still_matches(&path))
+            {
+                self.save_conflict = Some(index);
+                self.notify_message(
+                    format!("「{}」已被其他程序修改；请选择重新载入、另存为或覆盖", doc.title),
+                    cx,
+                );
+                cx.notify();
+                return false;
+            }
+        }
 
         let bytes = io::encode(&doc.text, doc.encoding, doc.eol);
         match io::atomic_write(&path, &bytes) {
@@ -1626,6 +1910,15 @@ impl RustOpenApp {
                     doc.dirty = false;
                     doc.stale = false;
                     doc.mtime = mtime;
+                    doc.disk_stamp = io::DiskStamp::read(&path);
+                    doc.clean_text = doc.text.clone();
+                }
+                if let Some(id) = self.docs.get(index).map(|doc| doc.recovery_id.clone()) {
+                    self.recovery.remove(&id);
+                    let _ = self.recovery.save();
+                }
+                if self.save_conflict == Some(index) {
+                    self.save_conflict = None;
                 }
                 self.session.push_recent(&path);
                 self.sync_session();
@@ -1760,6 +2053,7 @@ impl RustOpenApp {
         let key = Self::canonical_key(&path);
         let mtime = io::modified(&path);
         let lang_changed = self.docs[index].lang != new_lang;
+        let previous_recovery = self.docs[index].recovery_id.clone();
         {
             let doc = &mut self.docs[index];
             doc.path = Some(path.clone());
@@ -1767,14 +2061,19 @@ impl RustOpenApp {
             doc.title = title;
             doc.lang = new_lang.clone();
             doc.dirty = false;
+            doc.recovery_id = format!("file:{}", doc.key);
             doc.stale = false;
             doc.mtime = mtime;
+            doc.clean_text = SharedString::from(text.clone());
+            doc.disk_stamp = io::DiskStamp::read(&path);
             doc.kind = if new_lang == "markdown" {
                 DocKind::Markdown
             } else {
                 DocKind::Code
             };
         }
+        self.recovery.remove(&previous_recovery);
+        let _ = self.recovery.save();
         if lang_changed {
             // 换语言 = 换语法树，只能重建 EditorState；文本原样带过去。
             let read_only = self.docs[index].read_only;
@@ -1789,6 +2088,9 @@ impl RustOpenApp {
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         let _ = self.settings.save();
+        if self.save_conflict == Some(index) {
+            self.save_conflict = None;
+        }
         self.session.push_recent(&path);
         self.sync_session();
         self.notify_message(format!("已保存 {}", path.display()), cx);
@@ -1797,11 +2099,21 @@ impl RustOpenApp {
 
     fn reload_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.active;
+        self.reload_index(index, window, cx, false);
+    }
+
+    fn reload_index(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        force: bool,
+    ) {
         let Some(doc) = self.docs.get(index) else {
             return;
         };
         let Some(path) = doc.path.clone() else { return };
-        if doc.dirty {
+        if doc.dirty && !force {
             self.notify_message("文件有未保存的修改，先保存再重新载入".to_string(), cx);
             return;
         }
@@ -1828,12 +2140,15 @@ impl RustOpenApp {
         // 编辑器和文本一起换了，旧的装饰集合已经没有对应的文档。
         doc.find_marks = None;
         doc.find_ruler = None;
-        doc.text = SharedString::from(decoded.text);
+        doc.text = SharedString::from(decoded.text.clone());
+        doc.clean_text = SharedString::from(decoded.text);
+        doc.dirty = false;
         doc.encoding = decoded.encoding;
         doc.eol = decoded.eol;
         doc.read_only = read_only;
         doc.stale = false;
         doc.mtime = mtime;
+        doc.disk_stamp = io::DiskStamp::read(&path);
         doc.chars = chars;
         doc.lines = lines;
         doc.outline = outline;
@@ -1857,6 +2172,7 @@ impl RustOpenApp {
         if index >= self.docs.len() {
             return;
         }
+        self.stash_reading(index, cx);
         self.docs.remove(index);
         if self.docs.is_empty() {
             self.active = 0;
@@ -1864,6 +2180,8 @@ impl RustOpenApp {
             self.reveal_active_tab = false;
             self.session.clear_open();
             let _ = self.session.save();
+            self.reading.active = None;
+            let _ = self.reading.save();
             cx.notify();
             return;
         }
@@ -1877,11 +2195,20 @@ impl RustOpenApp {
         if self.find.open {
             self.refresh_find(cx);
         }
+        self.reading.active = self.docs.get(self.active).and_then(|doc| doc.path.clone());
+        let _ = self.reading.save();
         self.sync_session();
         cx.notify();
     }
 
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.quitting && self.settings.run_in_background && !self.settings.tray_close_ack {
+            self.close_hint = true;
+            cx.notify();
+            return false;
+        }
+        self.stash_reading(self.active, cx);
+        self.flush_recovery();
         // 点窗口的关闭按钮时只收起窗口：全局热键挂在本进程上，进程一退
         // 「选中文件按快捷键打开」就全失效了。真退出走菜单 / Ctrl+Q。
         if close_action(self.quitting, self.settings.run_in_background) == CloseAction::Minimize {
@@ -1931,6 +2258,8 @@ impl RustOpenApp {
             doc.dirty = false;
         }
         self.pending_close = false;
+        self.recovery.entries.clear();
+        let _ = self.recovery.save();
         self.sync_session();
         let _ = self.session.save();
         let _ = cx;
@@ -1939,8 +2268,407 @@ impl RustOpenApp {
 
     // ---------------------------------------------------------------- 查找
 
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette_mode(PaletteMode::Commands, window, cx);
+    }
+
+    fn open_palette_mode(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.show_settings = false;
+        self.folder_keyboard = false;
+        self.palette_open = true;
+        self.palette_mode = mode;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.sync_readonly_mode(cx);
+        cx.defer_in(window, move |this, window, cx| {
+            let input = this.command_input.clone();
+            input.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+                state.focus(window, cx);
+            });
+            cx.notify();
+        });
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        self.sync_readonly_mode(cx);
+        let editor = self.docs.get(self.active).and_then(|doc| doc.editor.clone());
+        cx.defer_in(window, move |_this, window, cx| {
+            if let Some(editor) = editor {
+                let handle = editor.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// 命令以目录顺序排列；已打开标签按关键词匹配追加在后，支持“文件名 + 扩展名”多词筛选。
+    fn palette_entries(&self) -> Vec<PaletteEntry> {
+        if self.palette_mode == PaletteMode::Goto {
+            return Vec::new();
+        }
+        if self.palette_mode == PaletteMode::QuickOpen {
+            let mut candidates: Vec<(String, String, PathBuf)> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut push = |path: &Path| {
+                if seen.insert(Self::canonical_key(path)) {
+                    let title = path.file_name().map_or(path.display().to_string(), |name| name.to_string_lossy().to_string());
+                    candidates.push((title, path.display().to_string(), path.to_path_buf()));
+                }
+            };
+            for doc in &self.docs {
+                if let Some(path) = &doc.path {
+                    push(path);
+                }
+            }
+            for path in &self.session.recent {
+                if path.is_file() {
+                    push(path);
+                }
+            }
+            if let Some(folder) = &self.folder {
+                for entry in folder.entries.iter().filter(|entry| !entry.dir) {
+                    push(&entry.path);
+                }
+            }
+            let keyed: Vec<(String, String)> = candidates.iter().map(|(title, path, _)| (title.clone(), path.clone())).collect();
+            return workspace::rank_files(&self.palette_query, &keyed)
+                .into_iter()
+                .map(|index| PaletteEntry::File(candidates[index].2.clone()))
+                .collect();
+        }
+        if self.palette_mode == PaletteMode::Outline {
+            return self.docs.get(self.active).map(|doc| {
+                doc.outline.iter().enumerate().filter(|(_, item)| {
+                    self.palette_query.trim().is_empty() || item.title.to_lowercase().contains(&self.palette_query.trim().to_lowercase())
+                }).map(|(index, _)| PaletteEntry::Outline(index)).collect()
+            }).unwrap_or_default();
+        }
+        let command_query = self
+            .palette_query
+            .trim_start()
+            .strip_prefix('>')
+            .unwrap_or(&self.palette_query)
+            .trim_start();
+        let mut entries: Vec<_> = commands::filter_commands(command_query)
+            .into_iter()
+            .map(PaletteEntry::Command)
+            .collect();
+        let terms: Vec<_> = self.palette_query.to_lowercase().split_whitespace().map(str::to_owned).collect();
+        if self.palette_query.trim_start().starts_with('>') {
+            return entries;
+        }
+        for (index, doc) in self.docs.iter().enumerate() {
+            let key = format!("{} {}", doc.title, doc.path.as_deref().map_or(String::new(), |p| p.display().to_string())).to_lowercase();
+            if terms.iter().all(|term| key.contains(term)) {
+                entries.push(PaletteEntry::Tab(index));
+            }
+        }
+        entries
+    }
+
+    fn execute_palette_entry(
+        &mut self,
+        entry: PaletteEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match entry {
+            PaletteEntry::Tab(index) => {
+                if index < self.docs.len() {
+                    self.activate_tab(index, true, window, cx);
+                    self.close_palette(window, cx);
+                }
+            }
+            PaletteEntry::Command(index) => {
+                if let Some(command) = commands::COMMANDS.get(index) {
+                    self.close_palette(window, cx);
+                    self.run_command(command.id, window, cx);
+                }
+            }
+            PaletteEntry::File(path) => {
+                self.close_palette(window, cx);
+                self.open_path(&path, window, cx);
+            }
+            PaletteEntry::Outline(index) => {
+                self.close_palette(window, cx);
+                if let Some(item) = self.docs.get(self.active).and_then(|doc| doc.outline.get(index)).cloned() {
+                    self.jump_to(item.offset..item.offset, window, cx);
+                }
+            }
+        }
+    }
+
+    fn execute_palette_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_mode == PaletteMode::Goto {
+            let query = self.palette_query.clone();
+            let Some((line, column)) = workspace::parse_goto(&query) else {
+                self.notify_message("转到行：请输入 行号 或 行号:列号，例如 42 或 42:8".to_string(), cx);
+                return;
+            };
+            if self.goto_line(line, column, window, cx) {
+                self.close_palette(window, cx);
+            }
+            return;
+        }
+        let entries = self.palette_entries();
+        if let Some(entry) = entries.get(self.palette_selected).cloned() {
+            self.execute_palette_entry(entry, window, cx);
+        }
+    }
+
+    /// 命令目录的单一执行入口。菜单与快捷键仍保留各自现有行为，新入口不修改它们的语义。
+    fn run_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match id {
+            "file.new" => self.new_blank(window, cx),
+            "file.open" => self.choose_open(cx),
+            "file.open_folder" => self.choose_folder(cx),
+            "file.save" => self.save_active(window, cx),
+            "file.save_as" => self.save_as(self.active, window, cx),
+            "file.close_tab" => self.request_close_tab(self.active, cx),
+            "file.reload" => self.reload_active(window, cx),
+            "file.quick_open" => self.open_palette_mode(PaletteMode::QuickOpen, window, cx),
+            "goto.line" => self.open_palette_mode(PaletteMode::Goto, window, cx),
+            "view.outline_list" => self.open_palette_mode(PaletteMode::Outline, window, cx),
+            "edit.find" => self.open_find(false, window, cx),
+            "edit.replace" => self.open_find(true, window, cx),
+            "edit.format" => self.format_active(window, cx),
+            "view.outline" => {
+                self.outline_open = !self.outline_open;
+                self.settings.outline_open = self.outline_open;
+                self.rebuild_outline(cx);
+                let _ = self.settings.save();
+            }
+            "view.preview" => {
+                self.preview_open = !self.preview_open;
+                self.settings.preview_open = self.preview_open;
+                let _ = self.settings.save();
+                cx.notify();
+            }
+            "view.settings" => self.open_settings(cx),
+            "view.next_tab" => self.cycle_tab(true, window, cx),
+            "view.prev_tab" => self.cycle_tab(false, window, cx),
+            "view.back_tab" => self.back_to_previous_tab(window, cx),
+            "view.activity" => {
+                self.show_activity = true;
+                cx.notify();
+            }
+            "app.quit" => {
+                self.quitting = true;
+                if self.request_close(window, cx) {
+                    window.remove_window();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn palette_overlay(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let entries = self.palette_entries();
+        let selected = self.palette_selected.min(entries.len().saturating_sub(1));
+        let rows = entries.iter().take(14).enumerate().map(|(row_index, entry)| {
+            let (label, detail) = match entry {
+                PaletteEntry::Command(index) => {
+                    let command = &commands::COMMANDS[*index];
+                    (format!("{} · {}", command.category, command.label), command.shortcut.to_string())
+                }
+                PaletteEntry::Tab(index) => {
+                    let doc = &self.docs[*index];
+                    (format!("切换到标签 · {}", doc.title), if doc.dirty { "未保存".to_string() } else { String::new() })
+                }
+                PaletteEntry::File(path) => {
+                    (format!("打开文件 · {}", path.file_name().map_or(path.display().to_string(), |n| n.to_string_lossy().to_string())), path.display().to_string())
+                }
+                PaletteEntry::Outline(index) => {
+                    let title = self.docs.get(self.active).and_then(|doc| doc.outline.get(*index)).map(|item| item.title.clone()).unwrap_or_default();
+                    (format!("转到大纲 · {title}"), String::new())
+                }
+            };
+            let entry = entry.clone();
+            let target = entity.clone();
+            div()
+                .id(("palette-row", row_index))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .when(row_index == selected, |row| row.bg(theme.colors.accent.opacity(0.16)))
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.colors.accent.opacity(0.12)))
+                .on_click(move |_, window, cx| {
+                    target.update(cx, |app, cx| app.execute_palette_entry(entry.clone(), window, cx));
+                })
+                .child(div().text_sm().child(label))
+                .child(div().text_xs().text_color(theme.colors.muted_foreground).child(detail))
+        }).collect::<Vec<_>>();
+        let empty = rows.is_empty();
+        let placeholder = match self.palette_mode {
+            PaletteMode::Commands => "输入命令名称，或按 > 仅搜索命令",
+            PaletteMode::QuickOpen => "输入文件名或路径关键字，快速打开最近访问或目录树中的文件",
+            PaletteMode::Goto => "输入行号或 行号:列号（列按字符计，从 1 开始），Enter 跳转",
+            PaletteMode::Outline => "输入符号或标题关键字筛选当前文件大纲",
+        };
+        let empty_text = match self.palette_mode {
+            PaletteMode::Commands => "没有匹配的命令或已打开标签",
+            PaletteMode::QuickOpen => "没有匹配的已打开文件或目录树文件",
+            PaletteMode::Goto => "输入 42 或 42:8 后按 Enter；Esc 取消",
+            PaletteMode::Outline => "没有匹配的大纲条目；当前文件可能没有可识别的符号",
+        };
+        let footer = match self.palette_mode {
+            PaletteMode::Commands => "↑↓ 选择 · Enter 执行 · Esc 关闭 · > 仅搜索命令",
+            PaletteMode::QuickOpen => "↑↓ 选择 · Enter 打开 · Esc 关闭",
+            PaletteMode::Goto => "Enter 跳转 · Esc 取消",
+            PaletteMode::Outline => "↑↓ 选择 · Enter 跳转 · Esc 关闭",
+        };
+        let badge = match self.palette_mode {
+            PaletteMode::Commands => "Ctrl+Shift+P",
+            PaletteMode::QuickOpen => "Ctrl+P",
+            PaletteMode::Goto => "Ctrl+G",
+            PaletteMode::Outline => "Ctrl+Shift+O",
+        };
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(56.0))
+            .bg(theme.colors.overlay)
+            .child(
+                div()
+                    .w(px(600.0))
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .rounded_lg()
+                    .bg(theme.colors.popover)
+                    .border_1()
+                    .border_color(theme.colors.border)
+                    .child(
+                        div()
+                            .px_1()
+                            .child(
+                                Editor::new(&self.command_input)
+                                    .with_size(Size::Small)
+                                    .h(px(34.0)),
+                            ),
+                    )
+                    .child(div().px_2().text_xs().text_color(theme.colors.muted_foreground).child(placeholder))
+                    .child(div().h(px(1.0)).bg(theme.colors.border))
+                    .children(rows)
+                    .when(empty, |list| list.child(div().px_3().py_6().text_sm().text_color(theme.colors.muted_foreground).child(empty_text)))
+                    .child(
+                        div()
+                            .px_2()
+                            .pt_1()
+                            .flex()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(theme.colors.muted_foreground)
+                            .child(footer)
+                            .child(badge),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn active_text(&self) -> Option<String> {
         self.docs.get(self.active).map(|d| d.text.to_string())
+    }
+
+    fn activity_overlay(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let now = Instant::now();
+        let rows = self.activity.iter().take(24).map(|(at, text)| {
+            let seconds = now.duration_since(*at).as_secs();
+            let age = if seconds < 5 {
+                "刚刚".to_string()
+            } else if seconds < 60 {
+                format!("{seconds} 秒前")
+            } else {
+                format!("{} 分钟前", seconds / 60)
+            };
+            div()
+                .flex()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .items_start()
+                .border_b_1()
+                .border_color(theme.colors.border.opacity(0.55))
+                .child(div().w(px(64.0)).flex_shrink_0().text_xs().text_color(theme.colors.muted_foreground).child(age))
+                .child(div().min_w_0().text_sm().child(text.clone()))
+        }).collect::<Vec<_>>();
+        let empty = rows.is_empty();
+        let clear = entity.clone();
+        let close = entity.clone();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.colors.overlay)
+            .child(
+                div()
+                    .w(px(560.0))
+                    .max_h(px(480.0))
+                    .flex()
+                    .flex_col()
+                    .rounded_lg()
+                    .bg(theme.colors.popover)
+                    .border_1()
+                    .border_color(theme.colors.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_4()
+                            .py_3()
+                            .child(div().text_lg().child("本次操作记录"))
+                            .child(Button::new("activity-clear").label("清空记录").small().ghost().on_click(move |_, _, cx| {
+                                clear.update(cx, |app, cx| {
+                                    app.activity.clear();
+                                    cx.notify();
+                                });
+                            })),
+                    )
+                    .child(div().h(px(1.0)).bg(theme.colors.border))
+                    .child(
+                        div()
+                            .id("activity-scroll")
+                            .overflow_y_scroll()
+                            .max_h(px(350.0))
+                            .when(empty, |list| list.child(div().p_5().text_sm().text_color(theme.colors.muted_foreground).child("还没有操作反馈。保存、打开、格式化和失败原因都会记录在这里。")))
+                            .children(rows),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .px_4()
+                            .py_3()
+                            .child(Button::new("activity-close").label("关闭").small().primary().on_click(move |_, _, cx| {
+                                close.update(cx, |app, cx| {
+                                    app.show_activity = false;
+                                    cx.notify();
+                                });
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn open_find(&mut self, with_replace: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -2036,7 +2764,7 @@ impl RustOpenApp {
         let Some(editor) = doc.editor.clone() else {
             return;
         };
-        let read_only = doc.read_only || self.find.open;
+        let read_only = doc.read_only || self.find.open || self.palette_open;
         editor.update(cx, |state, cx| state.set_readonly(read_only, cx));
     }
 
@@ -2185,6 +2913,30 @@ impl RustOpenApp {
         cx.notify();
     }
 
+    fn goto_line(&mut self, line: u32, column: Option<u32>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(doc) = self.docs.get(self.active) else {
+            self.notify_message("转到行失败：当前没有打开的文本文件".to_string(), cx);
+            return false;
+        };
+        if doc.editor.is_none() {
+            self.notify_message("转到行失败：当前标签不是可编辑文本".to_string(), cx);
+            return false;
+        }
+        match workspace::locate_line(&doc.text, line, column) {
+            Ok(offset) => {
+                let title = doc.title.clone();
+                self.jump_to(offset..offset, window, cx);
+                self.notify_message(format!("已转到 {title} 第 {line} 行{}", column.map_or(String::new(), |c| format!("第 {c} 列"))), cx);
+                true
+            }
+            Err(err) => {
+                let message = format!("转到行失败：{}", err.message());
+                self.notify_message(message, cx);
+                false
+            }
+        }
+    }
+
     fn replace_one(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(hay) = self.active_text() else {
             return;
@@ -2200,11 +2952,39 @@ impl RustOpenApp {
         let Some(hay) = self.active_text() else {
             return;
         };
-        let Some((next, count)) = self.find.replace_all(&hay) else {
+        match self.find.replace_all(&hay) {
+            Ok(Some((next, count))) => {
+                self.apply_text(next, format!("已替换 {count} 处"), window, cx);
+            }
+            Ok(None) => self.notify_message("没有可替换的匹配".to_string(), cx),
+            Err(shown) => {
+                // 不拿预览列表改写文档：先保存完整原文，等用户明确确认全量规划。
+                self.replace_confirm = Some(hay);
+                self.notify_message(
+                    format!(
+                        "已找到至少 {shown} 处匹配，超过单次预览上限；尚未修改任何文本"
+                    ),
+                    cx,
+                );
+                let _ = window;
+            }
+        }
+    }
+
+    fn confirm_replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hay) = self.replace_confirm.take() else {
+            return;
+        };
+        // 确认框打开期间正文与查询字段都未改动；再次核对，避免把旧结果写进新正文。
+        if self.active_text().as_deref() != Some(hay.as_str()) {
+            self.notify_message("确认期间正文已变化，请重新执行全部替换".to_string(), cx);
+            return;
+        }
+        let Some((next, count)) = self.find.replace_all_confirmed(&hay) else {
             self.notify_message("没有可替换的匹配".to_string(), cx);
             return;
         };
-        self.apply_text(next, format!("已替换 {count} 处"), window, cx);
+        self.apply_text(next, format!("已全量替换 {count} 处"), window, cx);
     }
 
     /// 把替换结果写回编辑器：替换期间编辑器是只读的，先临时解开。
@@ -2219,17 +2999,16 @@ impl RustOpenApp {
             let Some(doc) = self.docs.get_mut(self.active) else {
                 return;
             };
-            doc.dirty = true;
             doc.text = next.clone().into();
+            doc.dirty = doc.text != doc.clean_text;
             doc.editor.clone()
         };
         if let Some(editor) = editor {
             let payload = next.clone();
             editor.update(cx, |state, cx| {
-                state.set_readonly(false, cx);
-                state.set_value(payload, window, cx);
-                // 查找面板还开着：替换完继续保持只读，避免按键漏进文档。
-                state.set_readonly(true, cx);
+                // `replace_all` 写入同一个撤销栈；`set_value` 会清空历史。
+                // 它临时解除 readonly，写入后自动还原。
+                state.replace_all(payload, window, cx);
             });
         }
         self.rebuild_outline(cx);
@@ -2290,6 +3069,158 @@ impl RustOpenApp {
         self.session.open = self.docs.iter().filter_map(|d| d.path.clone()).collect();
         self.session.active = self.active.min(self.session.open.len().saturating_sub(1));
         self.session.prune_missing();
+        self.refresh_tray_tip();
+    }
+
+    /// 切换前记录当前选区；用于标签切换和 Alt+Left 返回，不读盘也不重置撤销栈。
+    fn activate_tab(
+        &mut self,
+        index: usize,
+        record_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.docs.len() || index == self.active && !record_history {
+            return;
+        }
+        self.folder_keyboard = false;
+        self.stash_reading(self.active, cx);
+        if record_history && index != self.active {
+            self.tab_back.push(self.active);
+            let overflow = self.tab_back.len().saturating_sub(32);
+            self.tab_back.drain(..overflow);
+        }
+        self.active = index;
+        self.reveal_active_tab = true;
+        if let Some(path) = self.docs[index].path.clone() {
+            self.reading.active = Some(path);
+            let _ = self.reading.save();
+        }
+        if let Some((editor, selection, scroll_y)) = self.docs.get(index).and_then(|doc| {
+            doc.editor.clone().map(|editor| (editor, doc.selection.clone(), doc.scroll_y))
+        }) {
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(selection, cx);
+                state.set_scroll_y_f64(scroll_y as f64, cx);
+            });
+            let handle = editor.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+        self.sync_readonly_mode(cx);
+        if self.find.open {
+            self.refresh_find(cx);
+        }
+        self.sync_session();
+        cx.notify();
+    }
+
+    /// 离开文本标签时同时记住选区与滚动位置，并落盘；图片/PDF 只保存滚动位置。
+    fn stash_reading(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get(index) else { return };
+        let Some(path) = doc.path.clone() else { return };
+        let (cursor, scroll_y) = if let Some(editor) = &doc.editor {
+            let range = editor.read(cx).selected_range();
+            let scroll_y = editor.read(cx).scroll_y_f64();
+            if let Some(doc) = self.docs.get_mut(index) {
+                doc.selection = range.clone();
+                doc.scroll_y = scroll_y as f32;
+            }
+            (range.start, scroll_y)
+        } else {
+            (0, doc.scroll_y.max(0.0) as f64)
+        };
+        self.reading.upsert(workspace::ReadingSpot {
+            path: path.clone(),
+            cursor,
+            scroll_y,
+        });
+        self.reading.active = Some(path);
+        let _ = self.reading.save();
+    }
+
+    /// 立即把当前所有未保存文本写入独立恢复副本；正常保存或主动放弃后清除。
+    fn flush_recovery(&mut self) {
+        self.last_recovery_at = Instant::now();
+        self.recovery_dirty = false;
+        for doc in &self.docs {
+            if doc.editor.is_some() {
+                if doc.dirty && !doc.text.is_empty() {
+                    self.recovery.upsert(workspace::RecoveryEntry {
+                        id: doc.recovery_id.clone(),
+                        path: doc.path.clone(),
+                        title: doc.title.clone(),
+                        text: doc.text.to_string(),
+                        saved_at: workspace::now_epoch(),
+                    });
+                } else {
+                    self.recovery.remove(&doc.recovery_id);
+                }
+            }
+        }
+        let _ = self.recovery.save();
+    }
+
+    fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.docs.len();
+        if count < 2 {
+            return;
+        }
+        let next = if forward {
+            (self.active + 1) % count
+        } else {
+            (self.active + count - 1) % count
+        };
+        self.activate_tab(next, true, window, cx);
+    }
+
+    fn back_to_previous_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(index) = self.tab_back.pop() {
+            if index < self.docs.len() && index != self.active {
+                self.activate_tab(index, false, window, cx);
+                break;
+            }
+        }
+    }
+
+    /// 托盘的生命周期跟随「保留在后台」：同一时间只有一个独立 UI 线程。
+    fn sync_tray(&mut self) {
+        if self.settings.run_in_background {
+            if self.tray.is_none() && self.hwnd != 0 {
+                let started = crate::tray::Tray::start(self.hwnd);
+                if let Some(tray) = &started {
+                    if self.tray_tip.is_empty() {
+                        self.tray_tip = "RustOpen".to_string();
+                    }
+                    tray.set_tip(&self.tray_tip);
+                } else {
+                    crate::logging::info("系统托盘启动失败，窗口与其他功能继续可用");
+                }
+                self.tray = started;
+            }
+        } else if self.tray.take().is_some() {
+            self.tray_tip.clear();
+        }
+    }
+
+    /// 工具提示只在可见状态变化时发 NIM_MODIFY，不在每帧刷托盘线程。
+    fn refresh_tray_tip(&mut self) {
+        let tip = if self.settings.run_in_background {
+            let dirty = self.docs.iter().filter(|doc| doc.dirty).count();
+            format!(
+                "RustOpen · {} 个文档 · {} 未保存",
+                self.docs.len(),
+                dirty
+            )
+        } else {
+            String::new()
+        };
+        if tip == self.tray_tip {
+            return;
+        }
+        self.tray_tip = tip;
+        if let Some(tray) = &self.tray {
+            tray.set_tip(&self.tray_tip);
+        }
     }
 
     /// 把窗口从最小化/后台捞回前台，让 render 里的 drain_pending 有机会跑。
@@ -2414,14 +3345,86 @@ impl RustOpenApp {
         let control = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
         let key = event.keystroke.key.as_str();
+        if self.palette_open {
+            match key {
+                "escape" => self.close_palette(window, cx),
+                "enter" => {
+                    self.palette_confirm = false;
+                    self.execute_palette_selection(window, cx);
+                }
+                "up" => {
+                    let count = self.palette_entries().len();
+                    if count > 0 {
+                        self.palette_selected = (self.palette_selected + count - 1) % count;
+                    }
+                    cx.notify();
+                }
+                "down" => {
+                    let count = self.palette_entries().len();
+                    if count > 0 {
+                        self.palette_selected = (self.palette_selected + 1) % count;
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.show_activity {
+            if key == "escape" {
+                self.show_activity = false;
+                cx.notify();
+            }
+            return;
+        }
         if self.capturing_hotkey {
             self.capture_hotkey(event, cx);
+            return;
+        }
+        // 模态确认期间不让快捷键穿透到正文，避免在询问时改动被保护的内容。
+        if self.replace_confirm.is_some() {
+            if key == "escape" {
+                self.replace_confirm = None;
+                cx.notify();
+            }
+            return;
+        }
+        if self.close_hint {
+            if key == "escape" {
+                self.close_hint = false;
+                cx.notify();
+            }
+            return;
+        }
+        if self.save_conflict.is_some() {
+            if key == "escape" || (control && key == "s") {
+                self.save_conflict = None;
+                cx.notify();
+            }
             return;
         }
         if self.menu.is_some() && key == "escape" {
             self.menu = None;
             cx.notify();
             return;
+        }
+        if !control && !event.keystroke.modifiers.alt && key == "f6" && self.folder.is_some() {
+            self.folder_keyboard = true;
+            window.focus(&self.focus, cx);
+            self.notify_message("目录键盘导航：↑↓ 选择 · ←→ 折叠/展开 · Enter 打开 · F5 刷新 · Esc 返回正文".to_string(), cx);
+            cx.notify();
+            return;
+        }
+        if self.folder_keyboard {
+            if key == "escape" {
+                self.folder_keyboard = false;
+                self.focus_active(window, cx);
+                cx.notify();
+                return;
+            }
+            if !control && !event.keystroke.modifiers.alt && self.handle_folder_key(key, window, cx) {
+                return;
+            }
         }
         if self.find.open && self.find_key(event, window, cx) {
             return;
@@ -2452,7 +3455,19 @@ impl RustOpenApp {
             self.format_active(window, cx);
             return;
         }
+        if control && key == "tab" {
+            self.cycle_tab(!shift, window, cx);
+            return;
+        }
+        if event.keystroke.modifiers.alt && !control && key == "left" {
+            self.back_to_previous_tab(window, cx);
+            return;
+        }
         match (control, shift, key) {
+            (true, true, "p" | "P") => self.open_palette(window, cx),
+            (true, false, "p") => self.open_palette_mode(PaletteMode::QuickOpen, window, cx),
+            (true, false, "g") => self.open_palette_mode(PaletteMode::Goto, window, cx),
+            (true, true, "o") => self.open_palette_mode(PaletteMode::Outline, window, cx),
             (true, false, "s") => self.save_active(window, cx),
             (true, true, "f") => self.format_active(window, cx),
             (true, true, "s") => {
@@ -2476,7 +3491,7 @@ impl RustOpenApp {
                 let _ = self.settings.save();
                 cx.notify();
             }
-            (true, false, "p") => {
+            (true, true, "v") => {
                 self.preview_open = !self.preview_open;
                 self.settings.preview_open = self.preview_open;
                 let _ = self.settings.save();
@@ -3215,17 +4230,9 @@ impl RustOpenApp {
                     })
                     .hover(|style| style.bg(theme.colors.list_hover))
                     .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         pick_entity.update(cx, |app, cx| {
-                            app.active = index;
-                            app.reveal_active_tab = true;
-                            app.sync_readonly_mode(cx);
-                            // 命中列表属于上一份文档，换标签要按新文档重算。
-                            if app.find.open {
-                                app.refresh_find(cx);
-                            }
-                            app.sync_session();
-                            cx.notify();
+                            app.activate_tab(index, true, window, cx);
                         });
                     })
                     .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
@@ -3864,23 +4871,24 @@ impl RustOpenApp {
 
     // ---------------------------------------------------------------- 文件夹
 
-    fn open_folder(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let tree = FolderTree::new(path);
-        let count = tree.entries.len();
-        let truncated = tree.truncated();
-        self.folder = Some(tree);
-        self.notify_message(
-            if truncated {
-                format!("已展开目录（前 {count} 项，已截断）")
-            } else {
-                format!("已展开目录（{count} 项），点左侧文件在右侧打开")
-            },
-            cx,
-        );
+    fn open_folder(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        // 目录扫描放到工作线程；结果由 tick 取回，主线程在此之间仍可编辑和切标签。
+        let root = path.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(FolderTree::new(&root));
+        });
+        self.folder_scan = Some(rx);
+        let input = self.folder_input.clone();
+        input.update(cx, |state, cx| state.set_value("", window, cx));
+        self.notify_message(format!("正在后台读取目录 {}…", path.display()), cx);
+        cx.notify();
     }
 
     fn close_folder(&mut self, cx: &mut Context<Self>) {
         self.folder = None;
+        self.folder_scan = None;
+        self.folder_keyboard = false;
         cx.notify();
     }
 
@@ -3889,6 +4897,79 @@ impl RustOpenApp {
             folder.toggle(&path);
         }
         cx.notify();
+    }
+
+    fn refresh_folder(&mut self, cx: &mut Context<Self>) {
+        if let Some(folder) = self.folder.as_mut() {
+            folder.refresh();
+            let count = folder.entries.len();
+            let truncated = folder.truncated();
+            self.notify_message(
+                if truncated {
+                    format!("目录已刷新：前 {count} 项，超出深度或数量上限未完全显示")
+                } else {
+                    format!("目录已刷新：{count} 项")
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn handle_folder_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(folder) = self.folder.as_mut() else { return false };
+        let Some(entry) = folder.visible_entry(folder.selected).cloned() else {
+            if key == "f5" {
+                self.refresh_folder(cx);
+                return true;
+            }
+            return false;
+        };
+        match key {
+            "up" | "down" => {
+                folder.move_selection(key == "down");
+                self.folder_scroll.scroll_to_item(folder.selected, ScrollStrategy::Center);
+                cx.notify();
+                true
+            }
+            "left" => {
+                if entry.dir && !folder.collapsed.contains(&entry.path) {
+                    folder.toggle(&entry.path);
+                } else if let Some(parent) = entry.path.parent() {
+                    if parent != folder.root {
+                        if let Some(pos) = folder.visible_pos(parent) {
+                            folder.selected = pos;
+                            self.folder_scroll.scroll_to_item(pos, ScrollStrategy::Center);
+                        }
+                    }
+                }
+                cx.notify();
+                true
+            }
+            "right" => {
+                if entry.dir && folder.collapsed.contains(&entry.path) {
+                    folder.expand(&entry.path);
+                }
+                cx.notify();
+                true
+            }
+            "enter" => {
+                if entry.dir {
+                    if let Some(folder) = self.folder.as_mut() {
+                        folder.toggle(&entry.path);
+                    }
+                } else {
+                    self.open_path(&entry.path, window, cx);
+                }
+                cx.notify();
+                true
+            }
+            "f5" => {
+                self.refresh_folder(cx);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn folder_panel(&self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
@@ -3902,7 +4983,8 @@ impl RustOpenApp {
             .map(|d| d.key.clone())
             .unwrap_or_default();
         let mono_font = self.settings.mono_font.clone();
-        let row_sizes = std::rc::Rc::new(vec![size(px(280.0), px(22.0)); folder.visible_len()]);
+        let folder_keyboard = self.folder_keyboard;
+        let row_sizes = std::rc::Rc::new(vec![size(px(self.folder_width), px(22.0)); folder.visible_len()]);
         let row_entity = entity.clone();
         let list = v_virtual_list(
             entity.clone(),
@@ -3916,6 +4998,7 @@ impl RustOpenApp {
                     .filter_map(|index| {
                         let entry = folder.visible_entry(index)?;
                         let is_active = !active_key.is_empty() && entry.key == active_key;
+                        let is_selected = folder_keyboard && folder.selected == index;
                         let collapsed = entry.dir && folder.collapsed.contains(&entry.path);
                         let indent = px(8.0 + entry.depth as f32 * 12.0);
                         let icon = if entry.dir {
@@ -3927,7 +5010,7 @@ impl RustOpenApp {
                         } else {
                             crate::fileicon::glyph(&entry.name)
                         };
-                        let color = if is_active {
+                        let color = if is_active || is_selected {
                             theme.colors.accent
                         } else if entry.dir {
                             theme.colors.foreground
@@ -3958,7 +5041,7 @@ impl RustOpenApp {
                                 .cursor_pointer()
                                 .text_xs()
                                 .text_color(color)
-                                .when(is_active, |el| el.bg(theme.colors.list_hover))
+                                .when(is_active || is_selected, |el| el.bg(theme.colors.list_hover))
                                 .hover(|style| style.bg(theme.colors.list_hover))
                                 .child(
                                     div()
@@ -3991,7 +5074,7 @@ impl RustOpenApp {
         .w_full();
 
         div()
-            .w(px(280.0))
+            .w(px(self.folder_width))
             .h_full()
             .min_h_0()
             .flex()
@@ -4008,6 +5091,21 @@ impl RustOpenApp {
                     .py_2()
                     .border_b_1()
                     .border_color(theme.colors.border)
+                    .child(
+                        div()
+                            .id("folder-refresh")
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(theme.colors.muted_foreground)
+                            .hover(|style| style.text_color(theme.colors.foreground))
+                            .child("↻")
+                            .on_click({
+                                let entity = entity.clone();
+                                move |_, _, cx| {
+                                    entity.update(cx, |app, cx| app.refresh_folder(cx));
+                                }
+                            }),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -4031,6 +5129,34 @@ impl RustOpenApp {
                                     entity.update(cx, |app, cx| app.close_folder(cx));
                                 }
                             }),
+                    ),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.colors.border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                Editor::new(&self.folder_input)
+                                    .with_size(Size::Small)
+                                    .h(px(26.0)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.colors.muted_foreground)
+                                    .child(if folder_keyboard {
+                                        "键盘选择：↑↓ 移动 · Enter 打开 · ←→ 折叠/展开 · F5 刷新 · Esc 返回输入"
+                                    } else {
+                                        "输入即筛选 · F6 聚焦目录 · F5 刷新"
+                                    }),
+                            ),
                     ),
             )
             .when(folder.entries.is_empty(), {
@@ -5310,25 +6436,22 @@ impl RustOpenApp {
             }
 
             SettingsPage::Keys => {
-                let shortcuts: [(&'static str, &'static [&'static str]); 12] = [
-                    ("打开文件", &["Ctrl", "O"]),
-                    ("新建空白页", &["Ctrl", "N"]),
-                    ("保存", &["Ctrl", "S"]),
-                    ("另存为", &["Ctrl", "Shift", "S"]),
-                    ("关闭标签", &["Ctrl", "W"]),
-                    ("重新载入", &["Ctrl", "R"]),
-                    ("查找", &["Ctrl", "F"]),
-                    ("替换", &["Ctrl", "H"]),
-                    ("切换大纲", &["Ctrl", "B"]),
-                    ("切换预览", &["Ctrl", "P"]),
-                    ("格式化 JSON", &["Shift", "Alt", "F"]),
-                    ("打开设置", &["Ctrl", ","]),
-                ];
-                let rows = shortcuts
+                let rows = commands::COMMANDS
                     .iter()
-                    .map(|(label, keys)| shortcut_row(&theme, label, keys))
+                    .map(|command| {
+                        let keys: Vec<&'static str> = if command.shortcut.is_empty() {
+                            vec!["无默认快捷键"]
+                        } else {
+                            command.shortcut.split('+').collect()
+                        };
+                        shortcut_row(&theme, command.label, &keys)
+                    })
                     .collect::<Vec<_>>();
-                groups.push(settings_group(&theme, Some("全部快捷键"), rows));
+                groups.push(settings_group(
+                    &theme,
+                    Some("全部快捷键（Ctrl+Shift+P 打开命令与已打开标签）"),
+                    rows,
+                ));
             }
         }
 
@@ -5527,6 +6650,9 @@ impl RustOpenApp {
                                             app.discard_all_and_close(window, cx);
                                         } else if let Some(index) = app.pending_close_tab.take() {
                                             app.docs[index].dirty = false;
+                                            let id = app.docs[index].recovery_id.clone();
+                                            app.recovery.remove(&id);
+                                            let _ = app.recovery.save();
                                             app.close_tab_now(index, cx);
                                         }
                                     });
@@ -5557,11 +6683,240 @@ impl RustOpenApp {
             )
             .into_any_element()
     }
+
+    fn close_behavior_dialog(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let minimize = entity.clone();
+        let quit = entity.clone();
+        let cancel = entity.clone();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.colors.overlay)
+            .child(
+                div()
+                    .w(px(470.0))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .rounded_lg()
+                    .bg(theme.colors.popover)
+                    .border_1()
+                    .border_color(theme.colors.border)
+                    .child(div().text_lg().child("关闭窗口时怎么处理？"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.colors.muted_foreground)
+                            .child("最小化到托盘会保留标签、未保存内容和全局热键；彻底退出仍会先保护未保存文档。可在设置中随时更改。"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(Button::new("close-hint-cancel").label("取消").small().on_click({
+                                move |_, _, cx| {
+                                    cancel.update(cx, |app, cx| {
+                                        app.close_hint = false;
+                                        cx.notify();
+                                    });
+                                }
+                            }))
+                            .child(Button::new("close-hint-quit").label("彻底退出").small().on_click({
+                                move |_, window, cx| {
+                                    quit.update(cx, |app, cx| {
+                                        app.close_hint = false;
+                                        app.settings.run_in_background = false;
+                                        app.settings.tray_close_ack = true;
+                                        let _ = app.settings.save();
+                                        app.sync_tray();
+                                        if app.request_close(window, cx) {
+                                            window.remove_window();
+                                        }
+                                    });
+                                }
+                            }))
+                            .child(Button::new("close-hint-tray").label("最小化到托盘（记住）").small().primary().on_click({
+                                move |_, window, cx| {
+                                    minimize.update(cx, |app, cx| {
+                                        app.close_hint = false;
+                                        app.settings.tray_close_ack = true;
+                                        let _ = app.settings.save();
+                                        app.sync_session();
+                                        let _ = app.session.save();
+                                        window.minimize_window();
+                                        cx.notify();
+                                    });
+                                }
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn save_conflict_dialog(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let Some(index) = self.save_conflict else {
+            return div().into_any_element();
+        };
+        let title = self
+            .docs
+            .get(index)
+            .map(|doc| doc.title.clone())
+            .unwrap_or_default();
+        let conflict_entity = entity.clone();
+        let cancel_entity = entity.clone();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.colors.overlay)
+            .child(
+                div()
+                    .w(px(520.0))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .rounded_lg()
+                    .bg(theme.colors.popover)
+                    .border_1()
+                    .border_color(theme.colors.border)
+                    .child(div().text_lg().child(format!("「{title}」在磁盘上已变更")))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.colors.muted_foreground)
+                            .child("本次保存已暂停，原文件和你的内存修改都还在。重新载入会丢弃内存中的修改；另存为会保留当前内容到新文件。"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(Button::new("conflict-cancel").label("稍后处理").small().on_click({
+                                let entity = cancel_entity.clone();
+                                move |_, _, cx| {
+                                    entity.update(cx, |app, cx| {
+                                        app.save_conflict = None;
+                                        cx.notify();
+                                    });
+                                }
+                            }))
+                            .child(Button::new("conflict-reload").label("重新载入磁盘版本").small().on_click({
+                                let entity = conflict_entity.clone();
+                                move |_, window, cx| {
+                                    entity.update(cx, |app, cx| {
+                                        app.save_conflict = None;
+                                        app.reload_index(index, window, cx, true);
+                                        cx.notify();
+                                    });
+                                }
+                            }))
+                            .child(Button::new("conflict-save-as").label("另存为…").small().on_click({
+                                let entity = conflict_entity.clone();
+                                move |_, window, cx| {
+                                    entity.update(cx, |app, cx| {
+                                        app.save_conflict = None;
+                                        app.save_as(index, window, cx);
+                                    });
+                                }
+                            }))
+                            .child(Button::new("conflict-overwrite").label("覆盖磁盘版本").small().primary().on_click({
+                                let entity = conflict_entity.clone();
+                                move |_, _, cx| {
+                                    entity.update(cx, |app, cx| {
+                                        app.save_doc_checked(index, true, cx);
+                                        cx.notify();
+                                    });
+                                }
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn replace_limit_dialog(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let Some(_) = self.replace_confirm else {
+            return div().into_any_element();
+        };
+        let shown = self.find.matches.len();
+        let cancel_entity = entity.clone();
+        let confirm_entity = entity.clone();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.colors.overlay)
+            .child(
+                div()
+                    .w(px(500.0))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .rounded_lg()
+                    .bg(theme.colors.popover)
+                    .border_1()
+                    .border_color(theme.colors.border)
+                    .child(div().text_lg().child("全部替换范围较大"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.colors.muted_foreground)
+                            .child(format!("当前只是预览上限（至少 {shown} 处），尚未改动正文。继续会扫描整篇文档并一次替换所有匹配，可用 Ctrl+Z 一步撤销。")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(Button::new("replace-limit-cancel").label("取消").small().on_click({
+                                let entity = cancel_entity.clone();
+                                move |_, window, cx| {
+                                    entity.update(cx, |app, cx| {
+                                        app.replace_confirm = None;
+                                        app.focus_find_field(true, window, cx);
+                                        cx.notify();
+                                    });
+                                }
+                            }))
+                            .child(Button::new("replace-limit-confirm").label("全量替换").small().primary().on_click({
+                                let entity = confirm_entity.clone();
+                                move |_, window, cx| {
+                                    entity.update(cx, |app, cx| app.confirm_replace_all(window, cx));
+                                }
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for RustOpenApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.hwnd = window_hwnd(window).unwrap_or(self.hwnd);
+        if self.palette_confirm && self.palette_open {
+            self.palette_confirm = false;
+            self.execute_palette_selection(window, cx);
+        }
+        self.sync_tray();
         self.drain_pending(window, cx);
         if !self.pending_actions.is_empty() {
             for action in std::mem::take(&mut self.pending_actions) {
@@ -5576,6 +6931,13 @@ impl Render for RustOpenApp {
                         self.save_doc_to(index, &path, window, cx)
                     }
                 }
+            }
+        }
+        if self.pending_quit_from_tray {
+            self.pending_quit_from_tray = false;
+            self.quitting = true;
+            if self.request_close(window, cx) {
+                window.remove_window();
             }
         }
         // 字体下拉：候选列表与选中值都来自设置，只在设置面板开着时需要。
@@ -5754,6 +7116,7 @@ impl Render for RustOpenApp {
                                 .justify_end()
                                 .child(
                                     div()
+                                        .id("message-toast")
                                         .px_3()
                                         .py_1()
                                         .rounded_md()
@@ -5762,7 +7125,18 @@ impl Render for RustOpenApp {
                                         .border_color(theme.colors.border)
                                         .text_xs()
                                         .text_color(theme.colors.foreground)
-                                        .child(self.message.clone()),
+                                        .cursor_pointer()
+                                        .hover(|style| style.border_color(theme.colors.accent))
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            move |_, _, cx| {
+                                                entity.update(cx, |app, cx| {
+                                                    app.show_activity = true;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        })
+                                        .child(format!("{}  ·  查看记录", self.message)),
                                 ),
                         )
                     }),
@@ -5783,6 +7157,21 @@ impl Render for RustOpenApp {
         }
         if self.pending_binary.is_some() {
             root = root.child(self.binary_dialog(&entity, cx));
+        }
+        if self.save_conflict.is_some() {
+            root = root.child(self.save_conflict_dialog(&entity, cx));
+        }
+        if self.replace_confirm.is_some() {
+            root = root.child(self.replace_limit_dialog(&entity, cx));
+        }
+        if self.close_hint {
+            root = root.child(self.close_behavior_dialog(&entity, cx));
+        }
+        if self.palette_open {
+            root = root.child(self.palette_overlay(&entity, cx));
+        }
+        if self.show_activity && !self.palette_open {
+            root = root.child(self.activity_overlay(&entity, cx));
         }
         root
     }
@@ -6267,7 +7656,7 @@ fn code_swatch(theme: &Theme, colors: [u32; 4]) -> AnyElement {
 }
 
 /// 快捷键表的一行：动作名在左，键帽在右。
-fn shortcut_row(theme: &Theme, label: &'static str, keys: &'static [&'static str]) -> AnyElement {
+fn shortcut_row(theme: &Theme, label: &'static str, keys: &[&str]) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -6282,7 +7671,7 @@ fn shortcut_row(theme: &Theme, label: &'static str, keys: &'static [&'static str
                 .flex()
                 .items_center()
                 .gap(px(3.0))
-                .children(keys.iter().map(|key| keycap(theme, *key))),
+                .children(keys.iter().map(|key| keycap(theme, key))),
         )
         .into_any_element()
 }

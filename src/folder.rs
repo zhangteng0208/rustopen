@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_DEPTH: usize = 6;
 const MAX_ENTRIES: usize = 4000;
-const SKIP: [&str; 6] = ["target", ".git", "node_modules", ".idea", "dist", ".next"];
+pub const SKIP: [&str; 6] = ["target", ".git", "node_modules", ".idea", "dist", ".next"];
 
 /// 目录树里的一行。`depth` 决定缩进，`dir` 决定点下去是展开还是打开。
 #[derive(Clone, Debug)]
@@ -28,6 +28,8 @@ pub struct FolderTree {
     pub entries: Vec<FolderEntry>,
     pub collapsed: HashSet<PathBuf>,
     visible_indices: Vec<usize>,
+    pub filter: String,
+    pub selected: usize,
 }
 
 impl FolderTree {
@@ -44,6 +46,8 @@ impl FolderTree {
             entries,
             collapsed: HashSet::new(),
             visible_indices: Vec::new(),
+            filter: String::new(),
+            selected: 0,
         };
         tree.rebuild_visible();
         tree
@@ -61,9 +65,37 @@ impl FolderTree {
         collapsed
     }
 
+    pub fn expand(&mut self, path: &Path) {
+        if self.collapsed.remove(path) {
+            self.rebuild_visible();
+        }
+    }
+
     /// 只重算可见行的下标；折叠操作不频繁，渲染时直接按虚表下标借用条目。
     fn rebuild_visible(&mut self) {
         let mut out = Vec::new();
+        let needle = self.filter.trim().to_lowercase();
+        if !needle.is_empty() {
+            let mut ancestors: Vec<usize> = Vec::new();
+            for (index, entry) in self.entries.iter().enumerate() {
+                while ancestors.last().is_some_and(|&p| self.entries[p].depth >= entry.depth) {
+                    ancestors.pop();
+                }
+                if entry.name.to_lowercase().contains(&needle) {
+                    // 匹配项与它的父目录都显示；即使父目录原先折叠也临时展开。
+                    out.extend(ancestors.iter().copied());
+                    out.push(index);
+                }
+                if entry.dir {
+                    ancestors.push(index);
+                }
+            }
+            out.sort_unstable();
+            out.dedup();
+            self.visible_indices = out;
+            self.selected = self.selected.min(self.visible_indices.len().saturating_sub(1));
+            return;
+        }
         let mut hidden_below: Option<usize> = None;
         for (index, entry) in self.entries.iter().enumerate() {
             if let Some(depth) = hidden_below {
@@ -78,6 +110,45 @@ impl FolderTree {
             out.push(index);
         }
         self.visible_indices = out;
+        self.selected = self.selected.min(self.visible_indices.len().saturating_sub(1));
+    }
+
+    pub fn set_filter(&mut self, query: &str) {
+        if self.filter != query {
+            self.filter = query.to_string();
+            self.selected = 0;
+            self.rebuild_visible();
+        }
+    }
+
+    /// 手动刷新：重新读盘但保留折叠、过滤及尽量保留当前选中路径。
+    pub fn refresh(&mut self) {
+        let selected = self.visible_entry(self.selected).map(|entry| entry.path.clone());
+        self.entries = build_entries(&self.root);
+        self.collapsed.retain(|path| self.entries.iter().any(|entry| entry.dir && &entry.path == path));
+        self.rebuild_visible();
+        if let Some(path) = selected {
+            if let Some(pos) = (0..self.visible_len())
+                .find(|&i| self.visible_entry(i).is_some_and(|entry| entry.path == path))
+            {
+                self.selected = pos;
+            }
+        }
+    }
+
+    pub fn move_selection(&mut self, forward: bool) {
+        let len = self.visible_len();
+        if len > 0 {
+            self.selected = if forward {
+                (self.selected + 1).min(len - 1)
+            } else {
+                self.selected.saturating_sub(1)
+            };
+        }
+    }
+
+    pub fn visible_pos(&self, path: &Path) -> Option<usize> {
+        (0..self.visible_len()).find(|&i| self.visible_entry(i).is_some_and(|entry| entry.path == path))
     }
 
     /// 当前应该显示的行：折叠目录的子项被跳过。借用条目，不复制路径和名称。
