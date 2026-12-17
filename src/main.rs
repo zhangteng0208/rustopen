@@ -7,7 +7,9 @@
 
 mod codetheme;
 mod commands;
+mod compare;
 mod console;
+mod diff;
 mod fileicon;
 mod folder;
 mod fonts;

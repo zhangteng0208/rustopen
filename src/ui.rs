@@ -48,6 +48,9 @@ use crate::single_instance::Instance;
 use crate::update;
 use crate::workspace::{self, ReadingStore, RecoveryStore};
 
+#[path = "compare_ui.rs"]
+mod compare_ui;
+
 /// 标签始终排成一行；放不下时横向滚动，把全部空间留给标签。
 const TAB_ROW_HEIGHT: f32 = 34.0;
 /// 横向滚动条单独占一条，不覆盖标签文字和关闭按钮；仅溢出时出现。
@@ -119,6 +122,7 @@ impl SettingsPage {
 enum DialogKind {
     OpenFile,
     OpenFolder,
+    CompareFiles,
     /// 选一个装着 .ttf/.otf 的目录，作为额外字体来源。
     FontDir,
     SaveAs(usize),
@@ -128,6 +132,7 @@ enum PendingAction {
     Open(PathBuf),
     FontDir(PathBuf),
     SaveAsTo(usize, PathBuf),
+    CompareFile(PathBuf),
 }
 
 #[derive(Clone)]
@@ -363,6 +368,7 @@ pub struct RustOpenApp {
     /// 本次运行的操作反馈；即使浮条消失，也能重新查看最近做了什么、是否失败。
     activity: std::collections::VecDeque<(Instant, String)>,
     show_activity: bool,
+    compare: compare_ui::CompareState,
     reading: ReadingStore,
     recovery: RecoveryStore,
     recovery_dirty: bool,
@@ -524,6 +530,7 @@ impl RustOpenApp {
             tab_back: Vec::new(),
             activity: std::collections::VecDeque::new(),
             show_activity: false,
+            compare: compare_ui::CompareState::default(),
             reading,
             recovery,
             recovery_dirty: false,
@@ -1119,6 +1126,9 @@ impl RustOpenApp {
             }
         }
 
+        if self.poll_compare(cx) {
+            changed = true;
+        }
         // 未保存内容每两秒落一份有界快照；主写入仍在保存命令，恢复副本独立存放。
         if self.recovery_dirty && self.last_recovery_at.elapsed() >= Duration::from_secs(2) {
             self.flush_recovery();
@@ -1225,6 +1235,10 @@ impl RustOpenApp {
                         }
                         DialogKind::FontDir => {
                             self.pending_actions.push(PendingAction::FontDir(path));
+                        }
+                        DialogKind::CompareFiles => {
+                            self.pending_actions
+                                .push(PendingAction::CompareFile(path));
                         }
                         DialogKind::SaveAs(index) => {
                             self.pending_actions
@@ -1571,6 +1585,7 @@ impl RustOpenApp {
             find_ruler: None,
         });
         self.active = self.docs.len() - 1;
+        self.compare.reset();
         self.reveal_active_tab = true;
         let handle = editor.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
@@ -1593,6 +1608,7 @@ impl RustOpenApp {
             self.notify_message(format!("文件不存在：{}", path.display()), cx);
             return;
         }
+        self.compare.reset();
 
         // 拖进来/命令行给的是目录：当作工作区展开，不占标签。
         if path.is_dir() {
@@ -1972,7 +1988,7 @@ impl RustOpenApp {
                 }
                 match kind {
                     DialogKind::OpenFolder | DialogKind::FontDir => dialog.pick_folder(),
-                    DialogKind::OpenFile => dialog.pick_file(),
+                    DialogKind::OpenFile | DialogKind::CompareFiles => dialog.pick_file(),
                     DialogKind::SaveAs(_) => dialog.save_file(),
                 }
             });
@@ -2488,6 +2504,7 @@ impl RustOpenApp {
             "file.new" => self.new_blank(window, cx),
             "file.open" => self.choose_open(cx),
             "file.open_folder" => self.choose_folder(cx),
+            "file.compare" => self.open_compare_config(window, cx),
             "file.save" => self.save_active(window, cx),
             "file.save_as" => self.save_as(self.active, window, cx),
             "file.close_tab" => self.request_close_tab(self.active, cx),
@@ -3147,6 +3164,7 @@ impl RustOpenApp {
             return;
         }
         self.folder_keyboard = false;
+        self.compare.reset();
         self.stash_reading(self.active, cx);
         if record_history && index != self.active {
             self.tab_back.push(self.active);
@@ -3471,6 +3489,27 @@ impl RustOpenApp {
             cx.notify();
             return;
         }
+        let alt = event.keystroke.modifiers.alt;
+        if control && alt && key == "d" && !self.compare.is_overlay_open() {
+            self.open_compare_config(window, cx);
+            return;
+        }
+        if self.compare.is_viewing() {
+            if control && shift && key == "p" {
+                self.open_palette(window, cx);
+            } else if !control && !alt && key == "escape" {
+                self.compare_close(window, cx);
+            } else if !control && !alt && key == "f8" {
+                self.compare_step(!shift, cx);
+            }
+            return;
+        }
+        if self.compare.is_overlay_open() {
+            if !control && !alt && key == "escape" {
+                self.compare_close(window, cx);
+            }
+            return;
+        }
         if !control && !event.keystroke.modifiers.alt && key == "f6" && self.folder.is_some() {
             self.folder_keyboard = true;
             window.focus(&self.focus, cx);
@@ -3775,6 +3814,17 @@ impl RustOpenApp {
                     "打开文件夹…",
                     "",
                     |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| app.choose_folder(cx),
+                ));
+                items.push(Self::menu_item(
+                    &theme,
+                    entity,
+                    "menu-compare",
+                    IconName::ReplaceAll,
+                    "比较文件…",
+                    "Ctrl+Alt+D",
+                    |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        app.open_compare_config(window, cx)
+                    },
                 ));
                 items.push(Self::menu_sep(&theme));
                 items.push(Self::menu_item(
@@ -5337,6 +5387,11 @@ impl RustOpenApp {
                 body
             }
         };
+        let (inline_foreground, inline_background) =
+            look::inline_code_colors(self.settings.ui_theme);
+        let inline_code = StyleRefinement::default()
+            .text_color(inline_foreground)
+            .bg(inline_background);
         div()
             .w(px(width))
             .h_full()
@@ -5344,7 +5399,11 @@ impl RustOpenApp {
             .border_color(theme.colors.border)
             .bg(theme.colors.background)
             .overflow_y_scrollbar()
-            .child(div().p_4().child(markdown(body)))
+            .child(
+                div()
+                    .p_4()
+                    .child(markdown(body).inline_code_style(inline_code)),
+            )
             .into_any_element()
     }
 
@@ -7062,6 +7121,7 @@ impl Render for RustOpenApp {
                     PendingAction::SaveAsTo(index, path) => {
                         self.save_doc_to(index, &path, window, cx)
                     }
+                    PendingAction::CompareFile(path) => self.compare_file_picked(path, cx),
                 }
             }
         }
@@ -7091,6 +7151,7 @@ impl Render for RustOpenApp {
         let image_active = active_kind == Some(DocKind::Image);
         let markdown_active = active_kind == Some(DocKind::Markdown);
         let show_preview = markdown_active && self.preview_open;
+        let compare_active = self.compare.is_viewing();
 
         // 记录内容区可视尺寸：图片 / PDF 的滚动范围与「适应」都靠它。
         let viewport = window.viewport_size();
@@ -7099,14 +7160,16 @@ impl Render for RustOpenApp {
         if self.folder.is_some() {
             vw -= 280.0;
         }
-        if self.outline_open && !image_active {
+        if self.outline_open && !image_active && !compare_active {
             vw -= 220.0;
         }
         self.viewport_w = vw.max(160.0);
         self.viewport_h =
             (f32::from(viewport.height) - 32.0 - self.tab_bar_height() - 26.0).max(160.0);
 
-        let body: AnyElement = if self.docs.is_empty() {
+        let body: AnyElement = if compare_active {
+            self.compare_workspace(&entity, cx)
+        } else if self.docs.is_empty() {
             div()
                 .size_full()
                 .flex()
@@ -7232,7 +7295,7 @@ impl Render for RustOpenApp {
                         }
                     })
                     .children(folder_panel)
-                    .when(self.outline_open && !image_active, |el| {
+                    .when(self.outline_open && !image_active && !compare_active, |el| {
                         el.child(self.outline_panel(&entity, cx))
                     })
                     .child(div().flex().flex_1().min_w_0().child(body))
@@ -7298,6 +7361,9 @@ impl Render for RustOpenApp {
         }
         if self.close_hint {
             root = root.child(self.close_behavior_dialog(&entity, cx));
+        }
+        if self.compare.is_overlay_open() {
+            root = root.child(self.compare_overlay(&entity, cx));
         }
         if self.palette_open {
             root = root.child(self.palette_overlay(&entity, cx));
@@ -7993,6 +8059,11 @@ fn tab_close_targets(tab_count: usize, index: usize, action: TabCloseAction) -> 
 #[cfg(test)]
 mod language_tests {
     use super::{tab_close_targets, trailing_letters, TabCloseAction};
+
+    #[test]
+    fn compare_source_change_cancel_restores_existing_result() {
+        super::compare_ui::regression_checks();
+    }
 
     #[test]
     fn picks_letters_stuck_to_the_end_of_a_name() {

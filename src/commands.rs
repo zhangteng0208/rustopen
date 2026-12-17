@@ -15,6 +15,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "file.new", label: "新建空白页", shortcut: "Ctrl+N", category: "文件", keywords: "new tab 新建" },
     CommandSpec { id: "file.open", label: "打开文件…", shortcut: "Ctrl+O", category: "文件", keywords: "open file 打开" },
     CommandSpec { id: "file.open_folder", label: "打开文件夹…", shortcut: "", category: "文件", keywords: "folder workspace 目录 工作区" },
+    CommandSpec { id: "file.compare", label: "比较文件…", shortcut: "Ctrl+Alt+D", category: "文件", keywords: "compare diff 对比 比较 差异 快照 只读" },
     CommandSpec { id: "file.save", label: "保存", shortcut: "Ctrl+S", category: "文件", keywords: "save 写入" },
     CommandSpec { id: "file.save_as", label: "另存为…", shortcut: "Ctrl+Shift+S", category: "文件", keywords: "save as 导出" },
     CommandSpec { id: "file.close_tab", label: "关闭当前标签", shortcut: "Ctrl+W", category: "文件", keywords: "close tab 关闭" },

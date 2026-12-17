@@ -30,6 +30,24 @@ pub fn window_frame(theme: UiTheme) -> (u32, u32, u32) {
     }
 }
 
+/// Markdown 行内代码的 `(文字色, 底色)`。
+///
+/// 组件库默认拿 `theme.colors.accent` 当行内代码底色；在本应用里那是品牌强调色，
+/// SpaceX 的强调甚至是纯白，于是白底继承了正文的白色，代码就变成了一排纯白药丸。
+/// 行内代码需要自己的语义色：比页面稍深（或稍亮）的安静底色，配高对比的正文色，
+/// 不复用按钮、选中态或未保存圆点的强调色。
+pub fn inline_code_colors(kind: UiTheme) -> (Hsla, Hsla) {
+    let (foreground, background) = match kind {
+        UiTheme::Light => (0x1B1C20, 0xE9EBEF),
+        UiTheme::Dark => (0xE8E9EC, 0x2D3037),
+        UiTheme::Claude => (0x141413, 0xEFE9DE),
+        UiTheme::Apple => (0x1D1D1F, 0xEBEBEF),
+        UiTheme::SpaceX => (0xFFFFFF, 0x1F1F22),
+        UiTheme::DeepSeek => (0x1E232C, 0xD5E1F1),
+    };
+    (c(foreground), c(background))
+}
+
 /// 浅色 / 深色 / Claude / Apple / SpaceX 五套色板，一起写在一处，方便对照。
 pub fn apply(theme: &mut Theme, kind: UiTheme) {
     let colors = &mut theme.colors;
@@ -441,6 +459,44 @@ mod tests {
     fn luminance(color: Hsla) -> f32 {
         let rgba: Rgba = color.into();
         (rgba.r * 0.2126 + rgba.g * 0.7152 + rgba.b * 0.0722) as f32
+    }
+
+    fn relative_luminance(color: Hsla) -> f32 {
+        let rgba: Rgba = color.into();
+        let linear = |channel: f32| {
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(rgba.r) + 0.7152 * linear(rgba.g) + 0.0722 * linear(rgba.b)
+    }
+
+    fn contrast_ratio(first: Hsla, second: Hsla) -> f32 {
+        let first = relative_luminance(first);
+        let second = relative_luminance(second);
+        (first.max(second) + 0.05) / (first.min(second) + 0.05)
+    }
+
+    #[test]
+    fn markdown_inline_code_is_readable_in_every_theme() {
+        for kind in UiTheme::all() {
+            let (foreground, background) = inline_code_colors(*kind);
+            let text_contrast = contrast_ratio(foreground, background);
+            assert!(
+                text_contrast >= 7.0,
+                "{} 的行内代码文字对比度不足：{text_contrast:.2}:1",
+                kind.label()
+            );
+
+            let canvas_contrast = contrast_ratio(background, theme(*kind).colors.background);
+            assert!(
+                canvas_contrast >= 1.10,
+                "{} 的行内代码底色与画布区分不足：{canvas_contrast:.2}:1",
+                kind.label()
+            );
+        }
     }
 
     #[test]
