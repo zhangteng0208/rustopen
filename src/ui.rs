@@ -17,6 +17,7 @@ use gpui_kit::base::{
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::highlighter::HighlightTheme;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::input::{
     Editor, EditorState, InputEvent, OverviewRulerDecoration, OverviewRulerDecorationCollection,
     OverviewRulerLane, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, TabSize,
@@ -286,7 +287,8 @@ pub struct RustOpenApp {
     palette_mode: PaletteMode,
     outline_open: bool,
     pending_close: bool,
-    pending_close_tab: Option<usize>,
+    /// 待关闭的标签下标，按升序保存；每次从末尾取出，先删右侧，避免下标失效。
+    pending_close_tabs: Vec<usize>,
     /// 来自菜单「退出」/ Ctrl+Q 的真退出请求。
     ///
     /// 窗口关闭按钮只最小化（热键要留着用），只有这里置真才会真的退出。
@@ -480,7 +482,7 @@ impl RustOpenApp {
             palette_mode: PaletteMode::Commands,
             outline_open,
             pending_close: false,
-            pending_close_tab: None,
+            pending_close_tabs: Vec::new(),
             quitting: false,
             pending_open: Vec::new(),
             pending_binary: None,
@@ -2094,6 +2096,7 @@ impl RustOpenApp {
         self.session.push_recent(&path);
         self.sync_session();
         self.notify_message(format!("已保存 {}", path.display()), cx);
+        self.finish_pending_tab(index, cx);
         self.focus_active(window, cx);
     }
 
@@ -2157,15 +2160,75 @@ impl RustOpenApp {
     }
 
     fn request_close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.docs.len() {
+        self.request_close_tabs([index], cx);
+    }
+
+    /// 关闭一批标签。待确认项按升序入栈、从最大的下标开始处理：
+    /// 删除高位标签不会改变其余目标的下标，已保存的连续关掉，脏文档逐份确认。
+    fn request_close_tabs(
+        &mut self,
+        indices: impl IntoIterator<Item = usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_close || !self.pending_close_tabs.is_empty() {
             return;
         }
-        if self.docs[index].dirty {
-            self.pending_close_tab = Some(index);
-            cx.notify();
+        let mut targets: Vec<usize> = indices
+            .into_iter()
+            .filter(|&index| index < self.docs.len())
+            .collect();
+        if targets.is_empty() {
             return;
         }
+        targets.sort_unstable();
+        targets.dedup();
+        self.pending_close_tabs = targets;
+        self.close_pending_tabs(cx);
+    }
+
+    fn close_pending_tabs(&mut self, cx: &mut Context<Self>) {
+        while let Some(index) = self.pending_close_tabs.pop() {
+            let Some(doc) = self.docs.get(index) else {
+                continue;
+            };
+            if doc.dirty {
+                self.pending_close_tabs.push(index);
+                cx.notify();
+                return;
+            }
+            self.close_tab_now(index, cx);
+        }
+    }
+
+    fn discard_pending_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get_mut(index) else {
+            return;
+        };
+        doc.dirty = false;
+        let id = doc.recovery_id.clone();
+        self.recovery.remove(&id);
+        let _ = self.recovery.save();
         self.close_tab_now(index, cx);
+        self.close_pending_tabs(cx);
+    }
+
+    /// 保存或重新载入解决了当前待关闭项的脏状态后，继续处理批次里的其余标签。
+    fn finish_pending_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.pending_close_tabs.last() != Some(&index) {
+            return;
+        }
+        let Some(doc) = self.docs.get(index) else {
+            return;
+        };
+        if doc.dirty {
+            return;
+        }
+        let id = doc.recovery_id.clone();
+        self.recovery.remove(&id);
+        let _ = self.recovery.save();
+        self.pending_close_tabs.pop();
+        self.close_tab_now(index, cx);
+        self.close_pending_tabs(cx);
     }
 
     fn close_tab_now(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -4192,6 +4255,7 @@ impl RustOpenApp {
         let theme = cx.theme().clone();
         let accent = theme.colors.accent;
         let max_tab_width = (available_width - 16.0).clamp(96.0, TAB_MAX_WIDTH);
+        let tab_count = self.docs.len();
         let tabs = self
             .docs
             .iter()
@@ -4201,6 +4265,7 @@ impl RustOpenApp {
                 let close_entity = entity.clone();
                 let middle_entity = entity.clone();
                 let pick_entity = entity.clone();
+                let menu_entity = entity.clone();
                 let label = doc.display_name();
                 let tooltip = doc
                     .path
@@ -4269,6 +4334,65 @@ impl RustOpenApp {
                             })
                             .child("×"),
                     )
+                    .context_menu(move |menu: PopupMenu, _, _| {
+                        let close_one = menu_entity.clone();
+                        let close_others = menu_entity.clone();
+                        let close_left = menu_entity.clone();
+                        let close_right = menu_entity.clone();
+                        menu.item(PopupMenuItem::new("关闭").on_click(move |_, _, cx| {
+                            close_one.update(cx, |app, cx| {
+                                let targets = tab_close_targets(
+                                    app.docs.len(),
+                                    index,
+                                    TabCloseAction::One,
+                                );
+                                app.request_close_tabs(targets, cx);
+                            });
+                        }))
+                        .separator()
+                        .item(
+                            PopupMenuItem::new("关闭其他")
+                                .disabled(tab_count <= 1)
+                                .on_click(move |_, _, cx| {
+                                    close_others.update(cx, |app, cx| {
+                                        let targets = tab_close_targets(
+                                            app.docs.len(),
+                                            index,
+                                            TabCloseAction::Others,
+                                        );
+                                        app.request_close_tabs(targets, cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("关闭左侧")
+                                .disabled(index == 0)
+                                .on_click(move |_, _, cx| {
+                                    close_left.update(cx, |app, cx| {
+                                        let targets = tab_close_targets(
+                                            app.docs.len(),
+                                            index,
+                                            TabCloseAction::Left,
+                                        );
+                                        app.request_close_tabs(targets, cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("关闭右侧")
+                                .disabled(index + 1 >= tab_count)
+                                .on_click(move |_, _, cx| {
+                                    close_right.update(cx, |app, cx| {
+                                        let targets = tab_close_targets(
+                                            app.docs.len(),
+                                            index,
+                                            TabCloseAction::Right,
+                                        );
+                                        app.request_close_tabs(targets, cx);
+                                    });
+                                }),
+                        )
+                    })
             })
             .collect::<Vec<_>>();
 
@@ -6584,7 +6708,7 @@ impl RustOpenApp {
                 format!("{count} 个文档没有保存，退出后会丢失。"),
             )
         } else {
-            let index = self.pending_close_tab.unwrap_or(0);
+            let index = self.pending_close_tabs.last().copied().unwrap_or(0);
             let name = self
                 .docs
                 .get(index)
@@ -6637,7 +6761,7 @@ impl RustOpenApp {
                                 move |_, _, cx| {
                                     entity.update(cx, |app, cx| {
                                         app.pending_close = false;
-                                        app.pending_close_tab = None;
+                                        app.pending_close_tabs.clear();
                                         cx.notify();
                                     });
                                 }
@@ -6648,12 +6772,8 @@ impl RustOpenApp {
                                     entity.update(cx, |app, cx| {
                                         if app.pending_close {
                                             app.discard_all_and_close(window, cx);
-                                        } else if let Some(index) = app.pending_close_tab.take() {
-                                            app.docs[index].dirty = false;
-                                            let id = app.docs[index].recovery_id.clone();
-                                            app.recovery.remove(&id);
-                                            let _ = app.recovery.save();
-                                            app.close_tab_now(index, cx);
+                                        } else if let Some(index) = app.pending_close_tabs.pop() {
+                                            app.discard_pending_tab(index, cx);
                                         }
                                     });
                                 }
@@ -6669,10 +6789,19 @@ impl RustOpenApp {
                                             close_entity.update(cx, |app, cx| {
                                                 if app.pending_close {
                                                     app.save_all_and_close(window, cx);
-                                                } else if let Some(index) = app.pending_close_tab {
-                                                    if app.save_doc(index, cx) {
-                                                        app.pending_close_tab = None;
-                                                        app.close_tab_now(index, cx);
+                                                } else if let Some(index) =
+                                                    app.pending_close_tabs.last().copied()
+                                                {
+                                                    // 未命名文档先走另存为；对话框确认后，
+                                                    // save_doc_to 会接着关闭这一项和队列余下的标签。
+                                                    if app
+                                                        .docs
+                                                        .get(index)
+                                                        .is_some_and(|doc| doc.path.is_none())
+                                                    {
+                                                        app.save_as(index, window, cx);
+                                                    } else if app.save_doc(index, cx) {
+                                                        app.finish_pending_tab(index, cx);
                                                     }
                                                 }
                                             });
@@ -6820,6 +6949,7 @@ impl RustOpenApp {
                                     entity.update(cx, |app, cx| {
                                         app.save_conflict = None;
                                         app.reload_index(index, window, cx, true);
+                                        app.finish_pending_tab(index, cx);
                                         cx.notify();
                                     });
                                 }
@@ -6837,7 +6967,9 @@ impl RustOpenApp {
                                 let entity = conflict_entity.clone();
                                 move |_, _, cx| {
                                     entity.update(cx, |app, cx| {
-                                        app.save_doc_checked(index, true, cx);
+                                        if app.save_doc_checked(index, true, cx) {
+                                            app.finish_pending_tab(index, cx);
+                                        }
                                         cx.notify();
                                     });
                                 }
@@ -7149,7 +7281,7 @@ impl Render for RustOpenApp {
         if self.show_settings {
             root = root.child(self.settings_panel(&entity, cx));
         }
-        if self.pending_close || self.pending_close_tab.is_some() {
+        if self.pending_close || !self.pending_close_tabs.is_empty() {
             root = root.child(self.confirm_dialog(&entity, cx));
         }
         if self.encoding_menu {
@@ -7837,9 +7969,30 @@ fn close_action(quitting: bool, run_in_background: bool) -> CloseAction {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabCloseAction {
+    One,
+    Others,
+    Left,
+    Right,
+}
+
+/// 右键菜单的关闭范围。只返回原始下标；实际删除从最大的下标往前进行。
+fn tab_close_targets(tab_count: usize, index: usize, action: TabCloseAction) -> Vec<usize> {
+    if index >= tab_count {
+        return Vec::new();
+    }
+    match action {
+        TabCloseAction::One => vec![index],
+        TabCloseAction::Others => (0..tab_count).filter(|&i| i != index).collect(),
+        TabCloseAction::Left => (0..index).collect(),
+        TabCloseAction::Right => (index + 1..tab_count).collect(),
+    }
+}
+
 #[cfg(test)]
 mod language_tests {
-    use super::trailing_letters;
+    use super::{tab_close_targets, trailing_letters, TabCloseAction};
 
     #[test]
     fn picks_letters_stuck_to_the_end_of_a_name() {
@@ -7865,6 +8018,51 @@ mod language_tests {
         );
         // 兼容旧版本留下的名字。
         assert_eq!(next_untitled_title(["未命名-1"].into_iter()), "空白-2");
+    }
+
+    #[test]
+    fn tab_context_menu_targets_the_requested_scope() {
+        assert_eq!(tab_close_targets(5, 2, TabCloseAction::One), vec![2]);
+        assert_eq!(
+            tab_close_targets(5, 2, TabCloseAction::Others),
+            vec![0, 1, 3, 4]
+        );
+        assert_eq!(tab_close_targets(5, 2, TabCloseAction::Left), vec![0, 1]);
+        assert_eq!(tab_close_targets(5, 2, TabCloseAction::Right), vec![3, 4]);
+    }
+
+    #[test]
+    fn tab_context_menu_handles_edges_and_invalid_targets() {
+        assert!(tab_close_targets(1, 0, TabCloseAction::Others).is_empty());
+        assert!(tab_close_targets(3, 0, TabCloseAction::Left).is_empty());
+        assert_eq!(tab_close_targets(3, 0, TabCloseAction::Right), vec![1, 2]);
+        assert_eq!(tab_close_targets(3, 2, TabCloseAction::Left), vec![0, 1]);
+        assert!(tab_close_targets(3, 2, TabCloseAction::Right).is_empty());
+        for action in [
+            TabCloseAction::One,
+            TabCloseAction::Others,
+            TabCloseAction::Left,
+            TabCloseAction::Right,
+        ] {
+            assert!(tab_close_targets(0, 0, action).is_empty());
+            assert!(tab_close_targets(3, 3, action).is_empty());
+            assert!(tab_close_targets(3, usize::MAX, action).is_empty());
+        }
+    }
+
+    #[test]
+    fn descending_removal_preserves_the_intended_survivors() {
+        let remove = |action| {
+            let mut tabs = vec!['a', 'b', 'c', 'd', 'e'];
+            for index in tab_close_targets(tabs.len(), 2, action).into_iter().rev() {
+                tabs.remove(index);
+            }
+            tabs
+        };
+        assert_eq!(remove(TabCloseAction::One), vec!['a', 'b', 'd', 'e']);
+        assert_eq!(remove(TabCloseAction::Others), vec!['c']);
+        assert_eq!(remove(TabCloseAction::Left), vec!['c', 'd', 'e']);
+        assert_eq!(remove(TabCloseAction::Right), vec!['a', 'b', 'c']);
     }
 
     #[test]
