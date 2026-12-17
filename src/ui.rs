@@ -267,6 +267,10 @@ pub struct RustOpenApp {
     settings_apply_pending: bool,
     /// 从 settings.font_dir 载入、但不在系统字体表里的家族名。
     extra_fonts: Vec<String>,
+    /// 已经注册到 GPUI 的目录字体：路径 →（家族名，字节数）。重扫复用这些
+    /// 常驻内存的缓冲区，新增字重时才读盘注册，避免每次点击都泄漏一份。
+    loaded_font_files: std::collections::HashMap<PathBuf, (String, u64)>,
+    loaded_font_bytes: u64,
     show_settings: bool,
     /// 菜单栏展开中的一级菜单；None 表示全部收起。
     menu: Option<Menu>,
@@ -467,6 +471,8 @@ impl RustOpenApp {
             ui_font_select_items: Vec::new(),
             settings_apply_pending: false,
             extra_fonts: Vec::new(),
+            loaded_font_files: std::collections::HashMap::new(),
+            loaded_font_bytes: 0,
             show_settings: false,
             menu: None,
             settings_page: SettingsPage::default(),
@@ -761,75 +767,88 @@ impl RustOpenApp {
     /// 把 settings.font_dir 里的字体交给 GPUI 字体库。
     ///
     /// 系统没装这些字体时注册表里查不到，只能读文件字节；
-    /// dd_fonts 之后新出现的家族名就是这批字体，记下来供设置面板切用。
+    /// 按家族扫描整个目录，新增家族在重扫时增量注册，已有字重不重复占内存。
     fn apply_font_dir(&mut self, cx: &mut Context<Self>) {
-        self.extra_fonts.clear();
+        let mut extras = Vec::new();
         let dir = self.settings.font_dir.trim().to_string();
         if dir.is_empty() {
+            self.extra_fonts.clear();
             self.refresh_mono_fonts(cx);
             return;
         }
 
-        let paths = fonts::files(std::path::Path::new(&dir));
-        if paths.is_empty() {
+        let catalog = fonts::catalog(std::path::Path::new(&dir));
+        if catalog.is_empty() {
+            self.extra_fonts.clear();
             crate::logging::warn(&format!("字体目录里没有可用的 .ttf/.otf：{dir}"));
             self.refresh_mono_fonts(cx);
             return;
         }
 
-        let before: std::collections::HashSet<String> =
-            cx.text_system().all_font_names().into_iter().collect();
-
-        let mut fonts = Vec::new();
-        let mut families = Vec::new();
-        for path in &paths {
-            match std::fs::read(path) {
+        let mut additions = Vec::new();
+        let mut staged: Vec<(PathBuf, String, u64)> = Vec::new();
+        for face in catalog {
+            if let Some((family, _)) = self.loaded_font_files.get(&face.path) {
+                if !extras.iter().any(|name: &String| name.eq_ignore_ascii_case(family)) {
+                    extras.push(family.clone());
+                }
+                continue;
+            }
+            let remaining = fonts::MAX_DIR_BYTES.saturating_sub(self.loaded_font_bytes);
+            if face.bytes > remaining {
+                crate::logging::warn(&format!(
+                    "字体目录预算不足，跳过 {}（需要 {} 字节，剩余 {} 字节）",
+                    face.family, face.bytes, remaining
+                ));
+                continue;
+            }
+            match std::fs::read(&face.path) {
                 Ok(bytes) => {
-                    if let Some(name) = fonts::family_name(&bytes) {
-                        if !families
-                            .iter()
-                            .any(|f: &String| f.eq_ignore_ascii_case(&name))
-                        {
-                            families.push(name);
-                        }
+                    let actual = bytes.len() as u64;
+                    if actual > remaining {
+                        crate::logging::warn(&format!(
+                            "字体文件大小超过预算，跳过 {}",
+                            face.family
+                        ));
+                        continue;
                     }
                     // DirectWrite 的内存字体引用不复制数据：缓冲一旦释放，
                     // 字体文件就失效（选择时静默回退到系统字体）。这里故意
                     // 泄漏成 &'static [u8]，让字体在整个进程生命周期内有效。
                     let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-                    fonts.push(std::borrow::Cow::Borrowed(leaked));
+                    additions.push(std::borrow::Cow::Borrowed(leaked));
+                    staged.push((face.path, face.family, actual));
                 }
                 Err(error) => {
-                    crate::logging::warn(&format!("读取字体失败 {}：{error}", path.display()))
+                    crate::logging::warn(&format!(
+                        "读取字体失败 {}：{error}",
+                        face.path.display()
+                    ))
                 }
             }
         }
-        if fonts.is_empty() {
+        if additions.is_empty() {
+            self.extra_fonts = extras;
             self.refresh_mono_fonts(cx);
             return;
         }
 
-        match cx.text_system().add_fonts(fonts) {
+        match cx.text_system().add_fonts(additions) {
             Ok(()) => {
-                // 系统字体表不一定把新加的家族列出来，先用自己解析的名字兜底。
-                self.extra_fonts = cx
-                    .text_system()
-                    .all_font_names()
-                    .into_iter()
-                    .filter(|name| !before.contains(name))
-                    .collect();
-                for family in families {
-                    if !self
-                        .extra_fonts
-                        .iter()
-                        .any(|f| f.eq_ignore_ascii_case(&family))
-                    {
-                        self.extra_fonts.push(family);
+                let mut added = Vec::new();
+                for (path, family, bytes) in staged {
+                    self.loaded_font_files
+                        .insert(path, (family.clone(), bytes));
+                    self.loaded_font_bytes = self.loaded_font_bytes.saturating_add(bytes);
+                    if !extras.iter().any(|name: &String| name.eq_ignore_ascii_case(&family)) {
+                        extras.push(family.clone());
                     }
+                    added.push(family);
                 }
                 crate::logging::info(&format!(
-                    "已载入字体目录 {dir}：{}",
-                    self.extra_fonts.join(", ")
+                    "已载入字体目录 {dir}：新增 {} 个家族（{}）",
+                    added.len(),
+                    added.join(", ")
                 ));
             }
             Err(error) => {
@@ -837,6 +856,7 @@ impl RustOpenApp {
                 self.notify_message(format!("载入字体失败：{error}"), cx);
             }
         }
+        self.extra_fonts = extras;
         self.refresh_mono_fonts(cx);
     }
 
@@ -3341,6 +3361,9 @@ impl RustOpenApp {
     }
 
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        // 安装新字体或往字体目录放入文件后，再次打开设置即可发现新家族，
+        // 无需重启应用。
+        self.apply_font_dir(cx);
         self.show_settings = true;
         cx.notify();
     }
@@ -6013,7 +6036,7 @@ impl RustOpenApp {
                         settings_row(
                             &theme,
                             "代码字体",
-                            Some(format!("系统字体共 {} 个，可搜索", self.mono_fonts.len()).into()),
+                            Some(format!("可用字体共 {} 个，可搜索", self.mono_fonts.len()).into()),
                             mono_font,
                         ),
                         settings_row(
@@ -6085,6 +6108,22 @@ impl RustOpenApp {
                                 .flex()
                                 .items_center()
                                 .gap_2()
+                                .child({
+                                    let entity = entity.clone();
+                                    Button::new("font-dir-rescan")
+                                        .label("重新扫描")
+                                        .small()
+                                        .ghost()
+                                        .on_click(move |_, _, cx| {
+                                            entity.update(cx, |app, cx| {
+                                                app.apply_font_dir(cx);
+                                                app.notify_message(
+                                                    "已重新扫描字体目录".to_string(),
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                })
                                 .child({
                                     let entity = entity.clone();
                                     Button::new("font-dir-pick")

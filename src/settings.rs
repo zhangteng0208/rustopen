@@ -500,11 +500,9 @@ impl Settings {
     }
 }
 
-/// Reads the machine's font list once. Kept in its own module so both the
+/// Reads the machine's current font list. Kept in its own module so both the
 /// settings panel and tests can use it without a window.
 pub mod sysfont {
-    use std::sync::OnceLock;
-
     /// One installed font family, as Windows itself reports it.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct Face {
@@ -513,13 +511,12 @@ pub mod sysfont {
         pub monospaced: bool,
     }
 
-    static FACES: OnceLock<Vec<Face>> = OnceLock::new();
-
     /// Every family installed for this user, in the order Windows hands them
     /// over. Style variants ("Arial Bold") are already collapsed by GDI, which
     /// reports one entry per family and puts the style in a separate field.
+    /// 每次重新枚举，安装字体后重扫设置即可看到新家族。
     pub fn installed() -> Vec<Face> {
-        FACES.get_or_init(read_faces).clone()
+        read_faces()
     }
 
     #[allow(dead_code)]
