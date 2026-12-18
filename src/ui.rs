@@ -38,6 +38,10 @@ use crate::fmt;
 use crate::folder::FolderTree;
 use crate::fonts;
 use crate::hotkey::GlobalHotkey;
+use crate::image_view::{
+    image_layout, max_scroll, thumb_geometry, zoom_at_viewport_center, zoom_by_wheel, ScrollAxis,
+    ScrollDrag, ThumbGeometry, MAX_ZOOM, MIN_ZOOM,
+};
 use crate::io::{self, Encoding, Eol};
 use crate::look;
 use crate::outline::{self, OutlineItem};
@@ -218,7 +222,10 @@ impl Doc {
         match self.kind {
             DocKind::Image => {
                 let (w, h) = self.image_size.unwrap_or((960, 640));
-                (w as f32 * zoom + 48.0, h as f32 * zoom + 48.0)
+                (
+                    (w as f32 * zoom).max(32.0) + 48.0,
+                    (h as f32 * zoom).max(32.0) + 48.0,
+                )
             }
             DocKind::Pdf => {
                 let scale = zoom * 0.55;
@@ -324,6 +331,8 @@ pub struct RustOpenApp {
     /// 图片 / PDF 视图的可视区尺寸，render 时更新，用于滚动范围与「适应」计算。
     viewport_w: f32,
     viewport_h: f32,
+    /// 正在拖动的图片滚动条；仅图片视图会设置它。
+    image_scroll_drag: Option<ScrollDrag>,
     /// 标签行的横向滚动位置；标签多到放不下时由底部独立滚动条和外层滚轮驱动。
     tab_scroll: ScrollHandle,
     /// 上一帧布局测得标签是否溢出；它决定是否显示独立滚动条。
@@ -510,6 +519,7 @@ impl RustOpenApp {
             pdf_jobs: Vec::new(),
             viewport_w: 0.0,
             viewport_h: 0.0,
+            image_scroll_drag: None,
             tab_scroll: ScrollHandle::new(),
             tabs_overflow: false,
             tab_viewport_width: 0.0,
@@ -2197,6 +2207,20 @@ impl RustOpenApp {
 
     fn request_close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         self.request_close_tabs([index], cx);
+    }
+
+    /// 复制标签对应文档的完整路径；未保存的空白标签没有路径可复制。
+    fn copy_tab_path(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .docs
+            .get(index)
+            .and_then(|doc| doc.path.as_ref())
+            .map(|path| path.display().to_string())
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+        self.notify_message(format!("已复制路径：{path}"), cx);
     }
 
     /// 关闭一批标签。待确认项按升序入栈、从最大的下标开始处理：
@@ -4340,6 +4364,7 @@ impl RustOpenApp {
                 let pick_entity = entity.clone();
                 let menu_entity = entity.clone();
                 let label = doc.display_name();
+                let has_path = doc.path.is_some();
                 let tooltip = doc
                     .path
                     .as_ref()
@@ -4408,11 +4433,20 @@ impl RustOpenApp {
                             .child("×"),
                     )
                     .context_menu(move |menu: PopupMenu, _, _| {
+                        let copy_path = menu_entity.clone();
                         let close_one = menu_entity.clone();
                         let close_others = menu_entity.clone();
                         let close_left = menu_entity.clone();
                         let close_right = menu_entity.clone();
-                        menu.item(PopupMenuItem::new("关闭").on_click(move |_, _, cx| {
+                        menu.item(
+                            PopupMenuItem::new("复制路径")
+                                .disabled(!has_path)
+                                .on_click(move |_, _, cx| {
+                                    copy_path.update(cx, |app, cx| app.copy_tab_path(index, cx));
+                                }),
+                        )
+                        .separator()
+                        .item(PopupMenuItem::new("关闭").on_click(move |_, _, cx| {
                             close_one.update(cx, |app, cx| {
                                 let targets = tab_close_targets(
                                     app.docs.len(),
@@ -4862,15 +4896,95 @@ impl RustOpenApp {
     }
 
     fn zoom_active(&mut self, dy: f32, cx: &mut Context<Self>) {
-        let steps = if dy > 0.0 {
-            -0.1
-        } else if dy < 0.0 {
-            0.1
-        } else {
-            0.0
-        };
+        if dy == 0.0 {
+            return;
+        }
+        let (vw, vh) = self.viewport();
         if let Some(doc) = self.docs.get_mut(self.active) {
-            doc.zoom = (doc.zoom + steps).clamp(0.1, 8.0);
+            let target = zoom_by_wheel(doc.zoom, dy);
+            if doc.kind == DocKind::Image {
+                let (w, h) = doc.image_size.unwrap_or((960, 640));
+                let (zoom, sx, sy) = zoom_at_viewport_center(
+                    doc.zoom,
+                    doc.scroll_x,
+                    doc.scroll_y,
+                    target,
+                    w as f32,
+                    h as f32,
+                    vw,
+                    vh,
+                );
+                doc.zoom = zoom;
+                doc.scroll_x = sx;
+                doc.scroll_y = sy;
+            } else {
+                doc.zoom = target;
+            }
+        }
+        self.image_scroll_drag = None;
+        cx.notify();
+    }
+
+    fn image_scroll_geometry(&self, axis: ScrollAxis) -> Option<ThumbGeometry> {
+        let doc = self.docs.get(self.active)?;
+        if doc.kind != DocKind::Image {
+            return None;
+        }
+        let (vw, vh) = self.viewport();
+        let (w, h) = doc.image_size.unwrap_or((960, 640));
+        let (_, _, cw, ch, _, _) = image_layout(
+            doc.zoom.clamp(MIN_ZOOM, MAX_ZOOM),
+            w as f32,
+            h as f32,
+            vw,
+            vh,
+        );
+        match axis {
+            ScrollAxis::Horizontal => {
+                thumb_geometry(vw, cw, doc.scroll_x, (vw - 16.0).max(24.0))
+            }
+            ScrollAxis::Vertical => {
+                thumb_geometry(vh, ch, doc.scroll_y, (vh - 16.0).max(24.0))
+            }
+        }
+    }
+
+    /// 鼠标按在图片滚动条上：从当前偏移与指针位置开始拖动。
+    fn begin_image_drag(&mut self, axis: ScrollAxis, pointer: f32, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get(self.active) else {
+            return;
+        };
+        let scroll = match axis {
+            ScrollAxis::Horizontal => doc.scroll_x,
+            ScrollAxis::Vertical => doc.scroll_y,
+        };
+        self.image_scroll_drag = self
+            .image_scroll_geometry(axis)
+            .map(|thumb| ScrollDrag::new(axis, pointer, scroll, thumb));
+        cx.notify();
+    }
+
+    fn drag_image_to(&mut self, pointer_x: f32, pointer_y: f32, held: bool, cx: &mut Context<Self>) {
+        if !held {
+            if self.image_scroll_drag.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        let Some(drag) = self.image_scroll_drag else {
+            return;
+        };
+        let Some(doc) = self.docs.get_mut(self.active) else {
+            self.image_scroll_drag = None;
+            return;
+        };
+        if doc.kind != DocKind::Image {
+            self.image_scroll_drag = None;
+            return;
+        }
+        match drag.axis {
+            ScrollAxis::Horizontal => doc.scroll_x = drag.scroll_at(pointer_x),
+            ScrollAxis::Vertical => doc.scroll_y = drag.scroll_at(pointer_y),
         }
         cx.notify();
     }
@@ -4879,16 +4993,14 @@ impl RustOpenApp {
         let theme = cx.theme().clone();
         let backdrop = self.settings.image_backdrop;
         let (w, h) = doc.image_size.unwrap_or((960, 640));
-        let zoom = doc.zoom.clamp(0.1, 8.0);
-        let width = (w as f32 * zoom).max(32.0);
-        let height = (h as f32 * zoom).max(32.0);
+        let zoom = doc.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         let path = doc.path.clone().unwrap_or_default();
 
         let (vw, vh) = self.viewport();
-        let content_w = (width + 48.0).max(vw);
-        let content_h = (height + 48.0).max(vh);
-        let max_x = (content_w - vw).max(0.0);
-        let max_y = (content_h - vh).max(0.0);
+        let (width, height, content_w, content_h, _, _) =
+            image_layout(zoom, w as f32, h as f32, vw, vh);
+        let max_x = max_scroll(content_w, vw);
+        let max_y = max_scroll(content_h, vh);
         let sx = doc.scroll_x.clamp(0.0, max_x);
         let sy = doc.scroll_y.clamp(0.0, max_y);
 
@@ -4909,24 +5021,81 @@ impl RustOpenApp {
                     .object_fit(ObjectFit::Contain),
             );
 
-        let thumb = if max_y > 1.0 {
-            let track = (vh - 12.0).max(24.0);
-            let thumb_h = (track * vh / content_h).clamp(24.0, track);
-            let top = 6.0 + (track - thumb_h) * (sy / max_y).clamp(0.0, 1.0);
-            Some(
+        // 横向和纵向滚动条叠在画布边缘；仅在内容确实超出视口时出现。
+        // 轨道给拖动留出 12px 命中宽度，滑块跟随内容比例。
+        let mut bars = div().absolute().top_0().left_0().size_full();
+        let vertical_track = (vh - 16.0).max(24.0);
+        if let Some(thumb) = thumb_geometry(vh, content_h, sy, vertical_track) {
+            let on_down = {
+                let entity = entity.clone();
+                move |ev: &MouseDownEvent, _window: &mut Window, cx: &mut App| {
+                    let pointer = f32::from(ev.position.y);
+                    entity.update(cx, |app, cx| {
+                        app.begin_image_drag(ScrollAxis::Vertical, pointer, cx)
+                    });
+                }
+            };
+            bars = bars.child(
                 div()
+                    .id("image-vscroll-track")
                     .absolute()
-                    .right(px(3.0))
-                    .top(px(top))
-                    .w(px(6.0))
-                    .h(px(thumb_h))
+                    .right(px(2.0))
+                    .top(px(8.0))
+                    .w(px(12.0))
+                    .h(px(vertical_track))
                     .rounded_full()
                     .bg(theme.colors.border)
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
+                    .child(
+                        div()
+                            .id("image-vscroll-thumb")
+                            .absolute()
+                            .left(px(2.0))
+                            .top(px(thumb.offset))
+                            .w(px(8.0))
+                            .h(px(thumb.len))
+                            .rounded_full()
+                            .bg(theme.colors.muted_foreground)
+                            .hover(|style| style.bg(theme.colors.foreground))
+                            .on_mouse_down(MouseButton::Left, on_down),
+                    ),
+            );
+        }
+        let horizontal_track = (vw - 16.0).max(24.0);
+        if let Some(thumb) = thumb_geometry(vw, content_w, sx, horizontal_track) {
+            let on_down = {
+                let entity = entity.clone();
+                move |ev: &MouseDownEvent, _window: &mut Window, cx: &mut App| {
+                    let pointer = f32::from(ev.position.x);
+                    entity.update(cx, |app, cx| {
+                        app.begin_image_drag(ScrollAxis::Horizontal, pointer, cx)
+                    });
+                }
+            };
+            bars = bars.child(
+                div()
+                    .id("image-hscroll-track")
+                    .absolute()
+                    .left(px(8.0))
+                    .bottom(px(2.0))
+                    .w(px(horizontal_track))
+                    .h(px(12.0))
+                    .rounded_full()
+                    .bg(theme.colors.border)
+                    .child(
+                        div()
+                            .id("image-hscroll-thumb")
+                            .absolute()
+                            .left(px(thumb.offset))
+                            .top(px(2.0))
+                            .w(px(thumb.len))
+                            .h(px(8.0))
+                            .rounded_full()
+                            .bg(theme.colors.muted_foreground)
+                            .hover(|style| style.bg(theme.colors.foreground))
+                            .on_mouse_down(MouseButton::Left, on_down),
+                    ),
+            );
+        }
 
         let mut stage = div()
             .id("image-stage")
@@ -4937,7 +5106,11 @@ impl RustOpenApp {
             .on_scroll({
                 let entity = entity.clone();
                 move |ev: &ScrollEvent, _window, cx| {
-                    let (dx, dy) = wheel_delta(ev);
+                    let (mut dx, mut dy) = wheel_delta(ev);
+                    if ev.modifiers.shift && dx.abs() < f32::EPSILON {
+                        dx = dy;
+                        dy = 0.0;
+                    }
                     entity.update(cx, |app, cx| {
                         if ev.modifiers.control {
                             app.zoom_active(dy, cx);
@@ -4947,6 +5120,25 @@ impl RustOpenApp {
                         }
                     });
                 }
+            })
+            .on_mouse_move({
+                let entity = entity.clone();
+                move |ev: &MouseMoveEvent, _window, cx| {
+                    let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
+                    entity.update(cx, |app, cx| app.drag_image_to(x, y, ev.dragging(), cx));
+                }
+            })
+            .on_mouse_up(MouseButton::Left, {
+                let entity = entity.clone();
+                move |_, _, cx| {
+                    entity.update(cx, |app, _cx| app.image_scroll_drag = None);
+                }
+            })
+            .on_mouse_up_out(MouseButton::Left, {
+                let entity = entity.clone();
+                move |_, _, cx| {
+                    entity.update(cx, |app, _cx| app.image_scroll_drag = None);
+                }
             });
 
         stage = match backdrop {
@@ -4955,7 +5147,7 @@ impl RustOpenApp {
             ImageBackdrop::Checker => stage.child(checkerboard()),
         };
 
-        stage.child(content).children(thumb).into_any_element()
+        stage.child(content).child(bars).into_any_element()
     }
 
     /// PDF：把后台渲染好的页面纵向排开，复用图片的缩放比例。

@@ -15,6 +15,7 @@ mod folder;
 mod fonts;
 mod fmt;
 mod hotkey;
+mod image_view;
 mod io;
 mod logging;
 mod look;
