@@ -1,114 +1,103 @@
 # -*- coding: utf-8 -*-
-"""Compose the RustOpen brand usage sheet from the rendered PNG assets."""
-import os
+"""Compose the RustOpen brand sheet from the canonical raster icon exports."""
+from pathlib import Path
+
 from PIL import Image, ImageDraw, ImageFont
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-PNG = os.path.join(HERE, "png")
+HERE = Path(__file__).resolve().parent
+PNG = HERE / "png"
 
-W, H = 1600, 1180
-BG = (20, 21, 24)
-PANEL = (36, 38, 42)
-LIGHT = (242, 240, 236)
-INK = (212, 214, 218)
-AMBER = (233, 161, 59)
-DIM = (110, 115, 121)
-RULE = (44, 46, 50)
+W, H = 1600, 980
+BG = (16, 17, 20)
+PANEL = (27, 29, 33)
+INK = (216, 217, 221)
+DIM = (132, 137, 146)
+RULE = (48, 51, 57)
+ORANGE = (247, 117, 40)
 
 MONO = "C:/Windows/Fonts/consola.ttf"
 MONOB = "C:/Windows/Fonts/consolab.ttf"
 
 
-def font(path, size):
-    return ImageFont.truetype(path, size)
+def font(name, size):
+    return ImageFont.truetype(name, size)
 
 
-def load(name, size=None):
-    im = Image.open(os.path.join(PNG, name)).convert("RGBA")
-    if size:
-        im = im.resize((size, size), Image.LANCZOS)
-    return im
+def load(size):
+    path = PNG / f"rustopen-{size}.png"
+    with Image.open(path) as source:
+        return source.convert("RGBA")
 
 
-def text(d, xy, s, f, fill, spacing=0):
-    if not spacing:
-        d.text(xy, s, font=f, fill=fill)
-        return
+def spaced(draw, xy, value, face, fill, spacing=0):
     x, y = xy
-    for ch in s:
-        d.text((x, y), ch, font=f, fill=fill)
-        x += d.textlength(ch, font=f) + spacing
+    for char in value:
+        draw.text((x, y), char, font=face, fill=fill)
+        x += draw.textlength(char, font=face) + spacing
 
 
-img = Image.new("RGB", (W, H), BG)
-d = ImageDraw.Draw(img)
+sheet = Image.new("RGB", (W, H), BG)
+draw = ImageDraw.Draw(sheet)
+head = font(MONOB, 30)
+subhead = font(MONO, 19)
+label = font(MONO, 16)
+body = font(MONO, 22)
+small = font(MONO, 16)
 
-f_h1 = font(MONOB, 30)
-f_h2 = font(MONO, 19)
-f_lab = font(MONO, 16)
-f_panel = font(MONO, 22)
-f_panel2 = font(MONO, 16)
+spaced(draw, (84, 54), "RustOpen", head, INK, 6)
+draw.text((84, 98), "identity mark  /  raster master", font=subhead, fill=DIM)
 
-text(d, (84, 58), "RustOpen", f_h1, INK, spacing=6)
-text(d, (84, 100), "identity mark  /  v1", f_h2, DIM)
-
-# hero icon
-hero = load("rustopen-1024.png", 400)
-img.paste(hero, (84, 152), hero)
+hero = load(1024).resize((400, 400), Image.Resampling.LANCZOS)
+sheet.paste(hero, (84, 154), hero)
 
 mx = 540
-text(d, (mx, 158), "MARK", f_lab, AMBER, spacing=3)
-text(d, (mx, 188), "curly braces = code", f_h2, INK)
-text(d, (mx, 218), "amber caret = the line you are writing", f_h2, INK)
-text(d, (mx, 248), "the framed pair reads as a page", f_h2, INK)
+spaced(draw, (mx, 158), "MARK", label, ORANGE, 3)
+for y, copy in zip((190, 220, 250), (
+    "silver curly braces + orange caret = code in focus",
+    "one detached dot = the next idea, still being written",
+    "charcoal tile, generously rounded, black corners",
+)):
+    draw.text((mx, y), copy, font=subhead, fill=INK)
 
-text(d, (mx, 306), "PALETTE", f_lab, AMBER, spacing=3)
-sw = [("#1E1F22", (30, 31, 34), "ink"), ("#D4D6DA", (212, 214, 218), "text"),
-      ("#E9A13B", (233, 161, 59), "caret"), ("#F2F0EC", (242, 240, 236), "paper")]
-for i, (hexv, rgb, name) in enumerate(sw):
-    x = mx + i * 128
-    d.rounded_rectangle([x, 336, x + 104, 406], 12, fill=rgb, outline=(58, 60, 64), width=2)
-    text(d, (x, 418), hexv, f_lab, INK)
-    text(d, (x, 440), name, f_lab, DIM)
+spaced(draw, (mx, 306), "PALETTE", label, ORANGE, 3)
+swatches = (
+    ("#191A1E", (25, 26, 30), "charcoal"),
+    ("#D8D9DD", (216, 217, 221), "silver"),
+    ("#F77528", ORANGE, "signal orange"),
+    ("#000000", (0, 0, 0), "black"),
+)
+for index, (hex_value, rgb, name) in enumerate(swatches):
+    x = mx + index * 156
+    draw.rounded_rectangle([x, 336, x + 118, 406], 12, fill=rgb, outline=(64, 67, 74), width=2)
+    draw.text((x, 420), hex_value, font=label, fill=INK)
+    draw.text((x, 443), name, font=label, fill=DIM)
 
-text(d, (mx, 496), "SCALE", f_lab, AMBER, spacing=3)
-sizes = [("rustopen-128.png", 128, "128"), ("rustopen-64.png", 64, "64"),
-         ("rustopen-32.png", 32, "32"), ("rustopen-small-32.png", 32, "32*"),
-         ("rustopen-small-16.png", 16, "16*")]
+spaced(draw, (mx, 498), "SCALE", label, ORANGE, 3)
 x = mx
-for name, s, lab in sizes:
-    im = load(name, s)
-    img.paste(im, (x, 540 + (84 - s) // 2), im)
-    text(d, (x, 632), lab, f_lab, INK if "*" not in lab else AMBER)
-    x += s + 44
-text(d, (mx, 658), "* small cut: thicker stroke for 32 px and below", f_lab, DIM)
+for size in (128, 64, 32, 16):
+    icon = load(size)
+    sheet.paste(icon, (x, 542 + (96 - size) // 2), icon)
+    draw.text((x, 650), str(size), font=label, fill=INK)
+    x += size + 44
+draw.text((mx, 684), "one master / Lanczos downsample / opaque tile", font=label, fill=DIM)
 
-# panels
-d.rounded_rectangle([84, 700, 764, 892], 18, fill=LIGHT)
-mk = load("mark-dark.png", 160)
-img.paste(mk, (128, 716), mk)
-text(d, (330, 742), "on paper", f_panel, (30, 31, 34))
-text(d, (330, 780), "single-ink cut for light", f_panel2, (120, 118, 112))
-text(d, (330, 804), "backgrounds, print, docs", f_panel2, (120, 118, 112))
+# The same supplied tile on two backgrounds: its corners are part of the art.
+left = [84, 736, 766, 892]
+right = [806, 736, 1516, 892]
+draw.rounded_rectangle(left, 18, fill=(242, 240, 236))
+draw.rounded_rectangle(right, 18, fill=PANEL)
+for box, title, line, title_color, copy_color in (
+    (left, "ON LIGHT", "the opaque black corners stay intact", (30, 31, 34), (105, 102, 97)),
+    (right, "ON DARK", "charcoal tile / warm signal at the centre", INK, DIM),
+):
+    tile = load(256).resize((120, 120), Image.Resampling.LANCZOS)
+    sheet.paste(tile, (box[0] + 36, 754), tile)
+    draw.text((box[0] + 192, 776), title, font=body, fill=title_color)
+    draw.text((box[0] + 192, 816), line, font=small, fill=copy_color)
 
-d.rounded_rectangle([804, 700, 1516, 892], 18, fill=PANEL)
-mk2 = load("mark-ink.png", 160)
-img.paste(mk2, (848, 716), mk2)
-text(d, (1050, 742), "on panel", f_panel, INK)
-text(d, (1050, 780), "mark alone, no tile:", f_panel2, DIM)
-text(d, (1050, 804), "title bar, toolbar, favicon", f_panel2, DIM)
+draw.line([84, 934, 1516, 934], fill=RULE, width=1)
+draw.text((84, 946), "RustOpen  /  braces + caret + dot  /  icon master 1024  /  orange #F77528", font=label, fill=DIM)
 
-# lockup
-lk = Image.open(os.path.join(PNG, "lockup-plain.png")).convert("RGBA")
-lk = lk.resize((760, 228), Image.LANCZOS)
-img.paste(lk, (84, 928), lk)
-text(d, (900, 960), "LOCKUP", f_lab, AMBER, spacing=3)
-text(d, (900, 990), "mark + Consolas wordmark", f_h2, INK)
-text(d, (900, 1020), "“Rust” in text, “Open” in caret amber", f_h2, DIM)
-text(d, (900, 1050), "tracking 4 / cap-height aligned", f_h2, DIM)
-
-d.line([84, 1128, 1516, 1128], fill=RULE, width=1)
-text(d, (84, 1138), "RustOpen  /  braces + caret  /  1024 base grid  /  amber #E9A13B", f_lab, (74, 78, 84))
-
-img.save(os.path.join(HERE, "rustopen-brand.png"))
-print("ok")
+output = HERE / "rustopen-brand.png"
+sheet.save(output, optimize=True)
+print(f"{output.name} {sheet.size}")

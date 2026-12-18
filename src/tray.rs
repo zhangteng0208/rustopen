@@ -17,10 +17,12 @@ mod imp {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, LoadIconW,
-        PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+        GetWindowLongPtrW, LoadIconW,
+        LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
         SendMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage,
-        GWLP_USERDATA, HICON, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        GWLP_USERDATA, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MF_SEPARATOR,
+        MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
         TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND,
         WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
         WNDCLASSEXW, WS_OVERLAPPED,
@@ -46,6 +48,7 @@ mod imp {
         hwnd: HWND,
         sender: Sender<TrayCommand>,
         icon: HICON,
+        owns_icon: bool,
         taskbar_created: u32,
         tip: Vec<u16>,
     }
@@ -109,7 +112,9 @@ mod imp {
                     data.hWnd = hwnd;
                     data.uID = ICON_ID;
                     let _ = Shell_NotifyIconW(NIM_DELETE, &data);
-                    let _ = DestroyIcon((*state).icon);
+                    if (*state).owns_icon {
+                        let _ = DestroyIcon((*state).icon);
+                    }
                     let _ = DestroyWindow(hwnd);
                 }
                 LRESULT(0)
@@ -284,13 +289,26 @@ mod imp {
                 let _ = ready.send(None);
                 return;
             };
-            let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+            // 资源 1 是 build.rs 嵌入的 rustopen.ico。按当前系统的小图标尺寸
+            // 选帧，避免高 DPI 下拿 16 px 再放大，也区别于系统通用应用图标。
+            let (icon, owns_icon) = match LoadImageW(
+                Some(windows::Win32::Foundation::HINSTANCE(instance.0)),
+                PCWSTR(ICON_ID as usize as *const u16),
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_DEFAULTCOLOR,
+            ) {
+                Ok(handle) => (HICON(handle.0), true),
+                Err(_) => (LoadIconW(None, IDI_APPLICATION).unwrap_or_default(), false),
+            };
             let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
             let tip: Vec<u16> = "RustOpen".encode_utf16().chain(std::iter::once(0)).collect();
             let state = Box::into_raw(Box::new(TrayState {
                 hwnd,
                 sender,
                 icon,
+                owns_icon,
                 taskbar_created,
                 tip,
             }));

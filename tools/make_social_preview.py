@@ -1,15 +1,18 @@
 """生成 GitHub Social Preview 卡片（1280x640）。
 
-素材：brand/png/rustopen-512.png（图标方块），色板取自 src/look.rs：
-ink #1E1F22 / text #D4D6DA / paper #F2F0EC / caret #E9A13B
+素材：brand/png/rustopen-512.png（图标方块），强调色与品牌换色稿一致：
+ink #1E1F22 / text #D4D6DA / paper #F2F0EC / signal orange #F77528
 """
+from pathlib import Path
+import re
+
 from PIL import Image, ImageDraw, ImageFont
 
 W, H = 1280, 640
 INK = (30, 31, 34)
 TEXT = (212, 214, 218)
 PAPER = (242, 240, 236)
-CARET = (233, 161, 59)
+CARET = (247, 117, 40)
 DIM = (150, 155, 162)
 RIGHT = 1216          # 内容右边界
 X = 392               # 文字起点
@@ -53,7 +56,9 @@ for text in chips:
 d.text((X + 4, 536), "Rust + GPUI Kit · native Windows · no Electron", font=f_url, fill=DIM)
 
 d.text((96, 566), "github.com/zhangteng0208/rustopen", font=f_url, fill=CARET)
-ver = "v0.2.0"
+cargo_toml = Path(__file__).resolve().parent.parent / "Cargo.toml"
+version = re.search(r'^version = "([^"]+)"', cargo_toml.read_text(encoding="utf-8"), re.MULTILINE).group(1)
+ver = f"v{version}"
 d.text((W - 96 - d.textlength(ver, font=f_url), 566), ver, font=f_url, fill=DIM)
 
 img.save("docs/social-preview.png", optimize=True)
