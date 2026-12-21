@@ -1404,7 +1404,7 @@ impl RustOpenApp {
                         )
                         .child(list)
                         .when_some(config.message.clone(), |el, message| {
-                            el.child(div().px_3().py_2().rounded_md().bg(theme.colors.list).text_sm().text_color(DiffPalette::new(self.settings.ui_theme.is_dark(), theme).error).child(format!("提示 · {message}")))
+                            el.child(div().px_3().py_2().rounded_md().bg(theme.colors.list).text_sm().text_color(DiffPalette::new(true, theme).error).child(format!("提示 · {message}")))
                         })
                         .when(missing_tabs, |el| el.child(div().text_xs().text_color(theme.colors.muted_foreground).child("之前选中的某个标签已不可用，请在下方重新选择。")))
                         .child(
@@ -1454,7 +1454,7 @@ impl RustOpenApp {
         let mono_font = self.settings.mono_font.clone();
         let width = self.viewport_w.max(320.0);
         let sizes = Rc::new(vec![size(px(width), px(ROW_HEIGHT)); display_count]);
-        let palette = DiffPalette::new(self.settings.ui_theme.is_dark(), &theme);
+        let palette = DiffPalette::new(true, &theme);
         let border = theme.colors.border;
         let accent = theme.colors.accent;
         let fg = theme.colors.foreground;

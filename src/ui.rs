@@ -3,9 +3,11 @@
 //! 设计原则：
 //! - 编辑器与滚动都由 GPUI Kit 的 `EditorState` 提供（自带行号、折叠、tree-sitter 高亮）；
 //! - 应用自身只负责 chrome（工具栏、标签条、状态栏）与设置；
-//! - 品牌色只用朱红 #D1441A，且只出现在主操作与活动指示上；
+//! - 界面外观固定为 SpaceX 夜间设计：纯黑画布、冷白文字、1px 发丝线、4px 圆角（见 look.rs）；
+//! - 设置 →「外观」只保留代码语法高亮配色（CodeTheme），不再提供界面主题模式；
 //! - 任何会写盘的操作都必须先确认「这份内容确实能被无损写回」。
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
@@ -16,19 +18,19 @@ use gpui_kit::base::{
     VirtualListScrollHandle,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::highlighter::HighlightTheme;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::highlighter::{HighlightTheme, SyntaxHighlighter};
 use gpui_kit::component::input::{
     Editor, EditorState, InputEvent, OverviewRulerDecoration, OverviewRulerDecorationCollection,
     OverviewRulerLane, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, TabSize,
 };
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::text::markdown;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Size;
-use gpui_kit::component::{ActiveTheme, Icon, IndexPath, Sizable, Theme, ThemeMode};
+use gpui_kit::component::{ActiveTheme, Icon, IndexPath, Rope, Sizable, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -47,7 +49,7 @@ use crate::look;
 use crate::outline::{self, OutlineItem};
 use crate::search::SearchState;
 use crate::session::Session;
-use crate::settings::{CodeTheme, ImageBackdrop, Settings, UiTheme};
+use crate::settings::{CodeTheme, ImageBackdrop, Settings};
 use crate::single_instance::Instance;
 use crate::update;
 use crate::workspace::{self, ReadingStore, RecoveryStore};
@@ -109,7 +111,7 @@ impl SettingsPage {
 
     fn hint(self) -> &'static str {
         match self {
-            Self::Appearance => "界面深浅与代码高亮配色",
+            Self::Appearance => "界面外观固定 · 只选代码高亮配色",
             Self::Typography => "代码与界面的字体和字号",
             Self::Editor => "行号、换行与缩进",
             Self::Preview => "Markdown 与图片预览",
@@ -650,7 +652,9 @@ impl RustOpenApp {
         }
         if let Some(path) = startup_active {
             if let Some(index) = app.docs.iter().position(|doc| {
-                doc.path.as_deref().is_some_and(|open| Self::canonical_key(open) == Self::canonical_key(&path))
+                doc.path
+                    .as_deref()
+                    .is_some_and(|open| Self::canonical_key(open) == Self::canonical_key(&path))
             }) {
                 app.activate_tab(index, false, window, cx);
             }
@@ -673,7 +677,13 @@ impl RustOpenApp {
             }
         }
         if !app.recovery.entries.is_empty() {
-            app.notify_message(format!("已恢复 {} 份未保存草稿；请确认内容后另存为文件", app.recovery.entries.len()), cx);
+            app.notify_message(
+                format!(
+                    "已恢复 {} 份未保存草稿；请确认内容后另存为文件",
+                    app.recovery.entries.len()
+                ),
+                cx,
+            );
         }
         app.recovery_dirty = false;
         app.sync_session();
@@ -799,7 +809,10 @@ impl RustOpenApp {
         let mut staged: Vec<(PathBuf, String, u64)> = Vec::new();
         for face in catalog {
             if let Some((family, _)) = self.loaded_font_files.get(&face.path) {
-                if !extras.iter().any(|name: &String| name.eq_ignore_ascii_case(family)) {
+                if !extras
+                    .iter()
+                    .any(|name: &String| name.eq_ignore_ascii_case(family))
+                {
                     extras.push(family.clone());
                 }
                 continue;
@@ -830,10 +843,7 @@ impl RustOpenApp {
                     staged.push((face.path, face.family, actual));
                 }
                 Err(error) => {
-                    crate::logging::warn(&format!(
-                        "读取字体失败 {}：{error}",
-                        face.path.display()
-                    ))
+                    crate::logging::warn(&format!("读取字体失败 {}：{error}", face.path.display()))
                 }
             }
         }
@@ -847,10 +857,12 @@ impl RustOpenApp {
             Ok(()) => {
                 let mut added = Vec::new();
                 for (path, family, bytes) in staged {
-                    self.loaded_font_files
-                        .insert(path, (family.clone(), bytes));
+                    self.loaded_font_files.insert(path, (family.clone(), bytes));
                     self.loaded_font_bytes = self.loaded_font_bytes.saturating_add(bytes);
-                    if !extras.iter().any(|name: &String| name.eq_ignore_ascii_case(&family)) {
+                    if !extras
+                        .iter()
+                        .any(|name: &String| name.eq_ignore_ascii_case(&family))
+                    {
                         extras.push(family.clone());
                     }
                     added.push(family);
@@ -1005,7 +1017,6 @@ impl RustOpenApp {
         let defaults = Settings::default();
         match self.settings_page {
             SettingsPage::Appearance => {
-                self.settings.ui_theme = defaults.ui_theme;
                 self.settings.code_theme = defaults.code_theme;
             }
             SettingsPage::Typography => {
@@ -1063,11 +1074,16 @@ impl RustOpenApp {
                     tree.set_filter(&self.folder_input.read(cx).value().to_string());
                     self.folder = Some(tree);
                     self.folder_scan = None;
-                    self.notify_message(if truncated {
-                        format!("后台目录读取完成：前 {count} 项，已达数量上限，可输入关键字过滤")
-                    } else {
-                        format!("后台目录读取完成：{count} 项；输入过滤，F6 聚焦，F5 刷新")
-                    }, cx);
+                    self.notify_message(
+                        if truncated {
+                            format!(
+                                "后台目录读取完成：前 {count} 项，已达数量上限，可输入关键字过滤"
+                            )
+                        } else {
+                            format!("后台目录读取完成：{count} 项；输入过滤，F6 聚焦，F5 刷新")
+                        },
+                        cx,
+                    );
                     changed = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -1267,8 +1283,7 @@ impl RustOpenApp {
                             self.pending_actions.push(PendingAction::FontDir(path));
                         }
                         DialogKind::CompareFiles => {
-                            self.pending_actions
-                                .push(PendingAction::CompareFile(path));
+                            self.pending_actions.push(PendingAction::CompareFile(path));
                         }
                         DialogKind::SaveAs(index) => {
                             self.pending_actions
@@ -1305,42 +1320,25 @@ impl RustOpenApp {
     // ---------------------------------------------------------------- 主题
 
     fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let kind = self.settings.ui_theme;
-        let dark = kind.is_dark();
-        let mode = if dark {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        };
-        Theme::change(mode, Some(window), cx);
+        // 外观固定为 SpaceX 夜间设计：黑画布、白字、发丝线。主题模式已取消，
+        // 这里没有分支；用户能选的只有代码语法配色（self.settings.code_theme）。
+        Theme::change(ThemeMode::Dark, Some(window), cx);
 
-        // 先用一套中性灰阶覆盖整块色板，再只把强调色钉在一处。
         // 走 `Theme::update` 而不是 `global_mut`，否则 colors / tokens / base
         // 三份拷贝会各走各的（滚动条、画布背景会留在旧配色）。
         Theme::update(cx, |theme| {
-            look::apply(theme, kind);
+            look::apply(theme);
 
             theme.mono_font_family = self.settings.mono_font.clone().into();
             theme.mono_font_size = px(self.settings.mono_size);
             theme.font_family = self.settings.ui_font.clone().into();
             theme.font_size = px(self.settings.ui_size);
 
-            // 强调色：浅色 / 深色是朱红，Claude 换成 Anthropic 的珊瑚，
-            // Apple 换成 Action Blue（按下走 #0055AA，比 focus 蓝 #0071E3 稳住），
-            // DeepSeek 用品牌钴蓝 #4176E6，按下取深两档的 #2C53AB，
-            // SpaceX 没有品牌色，白本身就是强调。
-            let accent: Hsla = rgb(kind.accent()).into();
-            let (hover, active) = match kind {
-                UiTheme::Claude => (0xBC6C50, 0xA9583E),
-                UiTheme::Apple => (0x0071E3, 0x0055AA),
-                UiTheme::DeepSeek => (0x3662C9, 0x2C53AB),
-                UiTheme::SpaceX => (0xD8D8DC, 0xB4B4BA),
-                UiTheme::Dark => (0xB93A16, 0xA3330F),
-                UiTheme::Light => (0xB93A14, 0xA3330F),
-            };
-            let accent_hover: Hsla = rgb(hover).into();
-            let accent_active: Hsla = rgb(active).into();
-            let on_accent: Hsla = rgb(kind.accent_foreground()).into();
+            // 强调即白：选中块、主按钮压白底，字换黑。
+            let accent: Hsla = rgb(look::ACCENT).into();
+            let accent_hover: Hsla = rgb(look::ACCENT_HOVER).into();
+            let accent_active: Hsla = rgb(look::ACCENT_ACTIVE).into();
+            let on_accent: Hsla = rgb(look::ACCENT_FOREGROUND).into();
 
             theme.colors.accent = accent;
             theme.colors.accent_foreground = on_accent;
@@ -1356,23 +1354,19 @@ impl RustOpenApp {
             theme.colors.ring = accent;
             theme.colors.link = accent;
             theme.colors.link_hover = accent_hover;
-            // 选区只是强调色的淡淡一层，不抢文字。
-            theme.colors.selection = Hsla {
-                a: if dark { 0.28 } else { 0.16 },
-                ..accent
-            };
+            // 选区只是白色的一层淡影，不抢文字。
+            theme.colors.selection = Hsla { a: 0.28, ..accent };
 
-            let json = codetheme::theme_json(self.settings.code_theme, dark);
+            // 代码配色是独立选择：无论选哪套，都在近黑界面里按深色变体渲染。
+            let json = codetheme::theme_json(self.settings.code_theme, true);
             if let Ok(highlight) = serde_json::from_str::<HighlightTheme>(&json) {
                 theme.highlight_theme = std::sync::Arc::new(highlight);
             }
         });
 
-        // 原生标题栏默认永远是浅色，深色主题下会顶上一条白边。
-        // GPUI 不管这块，需要自己叫 DWM 打开沉浸式深色。
-        sync_native_chrome(window, kind);
+        // 原生标题栏默认按系统主题走，这里钉成深色 + 近黑标题栏。
+        sync_native_chrome(window);
     }
-
     fn update_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.sanitize();
         if let Err(err) = self.settings.save() {
@@ -1411,7 +1405,11 @@ impl RustOpenApp {
 
     fn notify_message(&mut self, text: String, cx: &mut Context<Self>) {
         self.message = text.clone();
-        if self.activity.front().is_none_or(|(_, previous)| previous != &text) {
+        if self
+            .activity
+            .front()
+            .is_none_or(|(_, previous)| previous != &text)
+        {
             self.activity.push_front((Instant::now(), text));
             self.activity.truncate(40);
         }
@@ -1657,7 +1655,10 @@ impl RustOpenApp {
         let mtime = io::modified(path);
 
         if Self::is_pdf(path) {
-            let saved_scroll = self.reading.get(path).map_or(0.0, |spot| spot.scroll_y.max(0.0));
+            let saved_scroll = self
+                .reading
+                .get(path)
+                .map_or(0.0, |spot| spot.scroll_y.max(0.0));
             let (sender, receiver) = std::sync::mpsc::channel();
             let target = path.to_path_buf();
             // WinRT 的 PDF 渲染是同步阻塞的，放后台线程，UI 靠 tick 轮询结果。
@@ -1709,7 +1710,10 @@ impl RustOpenApp {
 
         if Self::is_image(path) {
             let bytes = std::fs::read(path).unwrap_or_default();
-            let saved_scroll = self.reading.get(path).map_or(0.0, |spot| spot.scroll_y.max(0.0));
+            let saved_scroll = self
+                .reading
+                .get(path)
+                .map_or(0.0, |spot| spot.scroll_y.max(0.0));
             self.docs.push(Doc {
                 path: Some(path.to_path_buf()),
                 recovery_id: format!("file:{key}"),
@@ -1942,7 +1946,10 @@ impl RustOpenApp {
             {
                 self.save_conflict = Some(index);
                 self.notify_message(
-                    format!("「{}」已被其他程序修改；请选择重新载入、另存为或覆盖", doc.title),
+                    format!(
+                        "「{}」已被其他程序修改；请选择重新载入、另存为或覆盖",
+                        doc.title
+                    ),
                     cx,
                 );
                 cx.notify();
@@ -2395,7 +2402,12 @@ impl RustOpenApp {
         self.open_palette_mode(PaletteMode::Commands, window, cx);
     }
 
-    fn open_palette_mode(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_palette_mode(
+        &mut self,
+        mode: PaletteMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.menu = None;
         self.show_settings = false;
         self.folder_keyboard = false;
@@ -2417,7 +2429,10 @@ impl RustOpenApp {
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_open = false;
         self.sync_readonly_mode(cx);
-        let editor = self.docs.get(self.active).and_then(|doc| doc.editor.clone());
+        let editor = self
+            .docs
+            .get(self.active)
+            .and_then(|doc| doc.editor.clone());
         cx.defer_in(window, move |_this, window, cx| {
             if let Some(editor) = editor {
                 let handle = editor.read(cx).focus_handle(cx);
@@ -2437,7 +2452,9 @@ impl RustOpenApp {
             let mut seen = std::collections::HashSet::new();
             let mut push = |path: &Path| {
                 if seen.insert(Self::canonical_key(path)) {
-                    let title = path.file_name().map_or(path.display().to_string(), |name| name.to_string_lossy().to_string());
+                    let title = path.file_name().map_or(path.display().to_string(), |name| {
+                        name.to_string_lossy().to_string()
+                    });
                     candidates.push((title, path.display().to_string(), path.to_path_buf()));
                 }
             };
@@ -2456,18 +2473,34 @@ impl RustOpenApp {
                     push(&entry.path);
                 }
             }
-            let keyed: Vec<(String, String)> = candidates.iter().map(|(title, path, _)| (title.clone(), path.clone())).collect();
+            let keyed: Vec<(String, String)> = candidates
+                .iter()
+                .map(|(title, path, _)| (title.clone(), path.clone()))
+                .collect();
             return workspace::rank_files(&self.palette_query, &keyed)
                 .into_iter()
                 .map(|index| PaletteEntry::File(candidates[index].2.clone()))
                 .collect();
         }
         if self.palette_mode == PaletteMode::Outline {
-            return self.docs.get(self.active).map(|doc| {
-                doc.outline.iter().enumerate().filter(|(_, item)| {
-                    self.palette_query.trim().is_empty() || item.title.to_lowercase().contains(&self.palette_query.trim().to_lowercase())
-                }).map(|(index, _)| PaletteEntry::Outline(index)).collect()
-            }).unwrap_or_default();
+            return self
+                .docs
+                .get(self.active)
+                .map(|doc| {
+                    doc.outline
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, item)| {
+                            self.palette_query.trim().is_empty()
+                                || item
+                                    .title
+                                    .to_lowercase()
+                                    .contains(&self.palette_query.trim().to_lowercase())
+                        })
+                        .map(|(index, _)| PaletteEntry::Outline(index))
+                        .collect()
+                })
+                .unwrap_or_default();
         }
         let command_query = self
             .palette_query
@@ -2479,12 +2512,24 @@ impl RustOpenApp {
             .into_iter()
             .map(PaletteEntry::Command)
             .collect();
-        let terms: Vec<_> = self.palette_query.to_lowercase().split_whitespace().map(str::to_owned).collect();
+        let terms: Vec<_> = self
+            .palette_query
+            .to_lowercase()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
         if self.palette_query.trim_start().starts_with('>') {
             return entries;
         }
         for (index, doc) in self.docs.iter().enumerate() {
-            let key = format!("{} {}", doc.title, doc.path.as_deref().map_or(String::new(), |p| p.display().to_string())).to_lowercase();
+            let key = format!(
+                "{} {}",
+                doc.title,
+                doc.path
+                    .as_deref()
+                    .map_or(String::new(), |p| p.display().to_string())
+            )
+            .to_lowercase();
             if terms.iter().all(|term| key.contains(term)) {
                 entries.push(PaletteEntry::Tab(index));
             }
@@ -2517,7 +2562,12 @@ impl RustOpenApp {
             }
             PaletteEntry::Outline(index) => {
                 self.close_palette(window, cx);
-                if let Some(item) = self.docs.get(self.active).and_then(|doc| doc.outline.get(index)).cloned() {
+                if let Some(item) = self
+                    .docs
+                    .get(self.active)
+                    .and_then(|doc| doc.outline.get(index))
+                    .cloned()
+                {
                     self.jump_to(item.offset..item.offset, window, cx);
                 }
             }
@@ -2528,7 +2578,10 @@ impl RustOpenApp {
         if self.palette_mode == PaletteMode::Goto {
             let query = self.palette_query.clone();
             let Some((line, column)) = workspace::parse_goto(&query) else {
-                self.notify_message("转到行：请输入 行号 或 行号:列号，例如 42 或 42:8".to_string(), cx);
+                self.notify_message(
+                    "转到行：请输入 行号 或 行号:列号，例如 42 或 42:8".to_string(),
+                    cx,
+                );
                 return;
             };
             if self.goto_line(line, column, window, cx) {
@@ -2593,44 +2646,79 @@ impl RustOpenApp {
         let theme = cx.theme().clone();
         let entries = self.palette_entries();
         let selected = self.palette_selected.min(entries.len().saturating_sub(1));
-        let rows = entries.iter().take(14).enumerate().map(|(row_index, entry)| {
-            let (label, detail) = match entry {
-                PaletteEntry::Command(index) => {
-                    let command = &commands::COMMANDS[*index];
-                    (format!("{} · {}", command.category, command.label), command.shortcut.to_string())
-                }
-                PaletteEntry::Tab(index) => {
-                    let doc = &self.docs[*index];
-                    (format!("切换到标签 · {}", doc.title), if doc.dirty { "未保存".to_string() } else { String::new() })
-                }
-                PaletteEntry::File(path) => {
-                    (format!("打开文件 · {}", path.file_name().map_or(path.display().to_string(), |n| n.to_string_lossy().to_string())), path.display().to_string())
-                }
-                PaletteEntry::Outline(index) => {
-                    let title = self.docs.get(self.active).and_then(|doc| doc.outline.get(*index)).map(|item| item.title.clone()).unwrap_or_default();
-                    (format!("转到大纲 · {title}"), String::new())
-                }
-            };
-            let entry = entry.clone();
-            let target = entity.clone();
-            div()
-                .id(("palette-row", row_index))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .when(row_index == selected, |row| row.bg(theme.colors.accent.opacity(0.16)))
-                .cursor_pointer()
-                .hover(|style| style.bg(theme.colors.accent.opacity(0.12)))
-                .on_click(move |_, window, cx| {
-                    target.update(cx, |app, cx| app.execute_palette_entry(entry.clone(), window, cx));
-                })
-                .child(div().text_sm().child(label))
-                .child(div().text_xs().text_color(theme.colors.muted_foreground).child(detail))
-        }).collect::<Vec<_>>();
+        let rows = entries
+            .iter()
+            .take(14)
+            .enumerate()
+            .map(|(row_index, entry)| {
+                let (label, detail) = match entry {
+                    PaletteEntry::Command(index) => {
+                        let command = &commands::COMMANDS[*index];
+                        (
+                            format!("{} · {}", command.category, command.label),
+                            command.shortcut.to_string(),
+                        )
+                    }
+                    PaletteEntry::Tab(index) => {
+                        let doc = &self.docs[*index];
+                        (
+                            format!("切换到标签 · {}", doc.title),
+                            if doc.dirty {
+                                "未保存".to_string()
+                            } else {
+                                String::new()
+                            },
+                        )
+                    }
+                    PaletteEntry::File(path) => (
+                        format!(
+                            "打开文件 · {}",
+                            path.file_name().map_or(path.display().to_string(), |n| n
+                                .to_string_lossy()
+                                .to_string())
+                        ),
+                        path.display().to_string(),
+                    ),
+                    PaletteEntry::Outline(index) => {
+                        let title = self
+                            .docs
+                            .get(self.active)
+                            .and_then(|doc| doc.outline.get(*index))
+                            .map(|item| item.title.clone())
+                            .unwrap_or_default();
+                        (format!("转到大纲 · {title}"), String::new())
+                    }
+                };
+                let entry = entry.clone();
+                let target = entity.clone();
+                div()
+                    .id(("palette-row", row_index))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .when(row_index == selected, |row| {
+                        row.bg(theme.colors.accent.opacity(0.16))
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.colors.accent.opacity(0.12)))
+                    .on_click(move |_, window, cx| {
+                        target.update(cx, |app, cx| {
+                            app.execute_palette_entry(entry.clone(), window, cx)
+                        });
+                    })
+                    .child(div().text_sm().child(label))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.colors.muted_foreground)
+                            .child(detail),
+                    )
+            })
+            .collect::<Vec<_>>();
         let empty = rows.is_empty();
         let placeholder = match self.palette_mode {
             PaletteMode::Commands => "输入命令名称，或按 > 仅搜索命令",
@@ -2678,18 +2766,31 @@ impl RustOpenApp {
                     .border_1()
                     .border_color(theme.colors.border)
                     .child(
-                        div()
-                            .px_1()
-                            .child(
-                                Editor::new(&self.command_input)
-                                    .with_size(Size::Small)
-                                    .h(px(34.0)),
-                            ),
+                        div().px_1().child(
+                            Editor::new(&self.command_input)
+                                .with_size(Size::Small)
+                                .h(px(34.0)),
+                        ),
                     )
-                    .child(div().px_2().text_xs().text_color(theme.colors.muted_foreground).child(placeholder))
+                    .child(
+                        div()
+                            .px_2()
+                            .text_xs()
+                            .text_color(theme.colors.muted_foreground)
+                            .child(placeholder),
+                    )
                     .child(div().h(px(1.0)).bg(theme.colors.border))
                     .children(rows)
-                    .when(empty, |list| list.child(div().px_3().py_6().text_sm().text_color(theme.colors.muted_foreground).child(empty_text)))
+                    .when(empty, |list| {
+                        list.child(
+                            div()
+                                .px_3()
+                                .py_6()
+                                .text_sm()
+                                .text_color(theme.colors.muted_foreground)
+                                .child(empty_text),
+                        )
+                    })
                     .child(
                         div()
                             .px_2()
@@ -2712,26 +2813,38 @@ impl RustOpenApp {
     fn activity_overlay(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let now = Instant::now();
-        let rows = self.activity.iter().take(24).map(|(at, text)| {
-            let seconds = now.duration_since(*at).as_secs();
-            let age = if seconds < 5 {
-                "刚刚".to_string()
-            } else if seconds < 60 {
-                format!("{seconds} 秒前")
-            } else {
-                format!("{} 分钟前", seconds / 60)
-            };
-            div()
-                .flex()
-                .gap_3()
-                .px_3()
-                .py_2()
-                .items_start()
-                .border_b_1()
-                .border_color(theme.colors.border.opacity(0.55))
-                .child(div().w(px(64.0)).flex_shrink_0().text_xs().text_color(theme.colors.muted_foreground).child(age))
-                .child(div().min_w_0().text_sm().child(text.clone()))
-        }).collect::<Vec<_>>();
+        let rows = self
+            .activity
+            .iter()
+            .take(24)
+            .map(|(at, text)| {
+                let seconds = now.duration_since(*at).as_secs();
+                let age = if seconds < 5 {
+                    "刚刚".to_string()
+                } else if seconds < 60 {
+                    format!("{seconds} 秒前")
+                } else {
+                    format!("{} 分钟前", seconds / 60)
+                };
+                div()
+                    .flex()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .items_start()
+                    .border_b_1()
+                    .border_color(theme.colors.border.opacity(0.55))
+                    .child(
+                        div()
+                            .w(px(64.0))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(theme.colors.muted_foreground)
+                            .child(age),
+                    )
+                    .child(div().min_w_0().text_sm().child(text.clone()))
+            })
+            .collect::<Vec<_>>();
         let empty = rows.is_empty();
         let clear = entity.clone();
         let close = entity.clone();
@@ -3037,7 +3150,13 @@ impl RustOpenApp {
         cx.notify();
     }
 
-    fn goto_line(&mut self, line: u32, column: Option<u32>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn goto_line(
+        &mut self,
+        line: u32,
+        column: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(doc) = self.docs.get(self.active) else {
             self.notify_message("转到行失败：当前没有打开的文本文件".to_string(), cx);
             return false;
@@ -3050,7 +3169,13 @@ impl RustOpenApp {
             Ok(offset) => {
                 let title = doc.title.clone();
                 self.jump_to(offset..offset, window, cx);
-                self.notify_message(format!("已转到 {title} 第 {line} 行{}", column.map_or(String::new(), |c| format!("第 {c} 列"))), cx);
+                self.notify_message(
+                    format!(
+                        "已转到 {title} 第 {line} 行{}",
+                        column.map_or(String::new(), |c| format!("第 {c} 列"))
+                    ),
+                    cx,
+                );
                 true
             }
             Err(err) => {
@@ -3085,9 +3210,7 @@ impl RustOpenApp {
                 // 不拿预览列表改写文档：先保存完整原文，等用户明确确认全量规划。
                 self.replace_confirm = Some(hay);
                 self.notify_message(
-                    format!(
-                        "已找到至少 {shown} 处匹配，超过单次预览上限；尚未修改任何文本"
-                    ),
+                    format!("已找到至少 {shown} 处匹配，超过单次预览上限；尚未修改任何文本"),
                     cx,
                 );
                 let _ = window;
@@ -3222,7 +3345,9 @@ impl RustOpenApp {
             let _ = self.reading.save();
         }
         if let Some((editor, selection, scroll_y)) = self.docs.get(index).and_then(|doc| {
-            doc.editor.clone().map(|editor| (editor, doc.selection.clone(), doc.scroll_y))
+            doc.editor
+                .clone()
+                .map(|editor| (editor, doc.selection.clone(), doc.scroll_y))
         }) {
             editor.update(cx, |state, cx| {
                 state.set_selected_range(selection, cx);
@@ -3241,7 +3366,9 @@ impl RustOpenApp {
 
     /// 离开文本标签时同时记住选区与滚动位置，并落盘；图片/PDF 只保存滚动位置。
     fn stash_reading(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(doc) = self.docs.get(index) else { return };
+        let Some(doc) = self.docs.get(index) else {
+            return;
+        };
         let Some(path) = doc.path.clone() else { return };
         let (cursor, scroll_y) = if let Some(editor) = &doc.editor {
             let range = editor.read(cx).selected_range();
@@ -3331,11 +3458,7 @@ impl RustOpenApp {
     fn refresh_tray_tip(&mut self) {
         let tip = if self.settings.run_in_background {
             let dirty = self.docs.iter().filter(|doc| doc.dirty).count();
-            format!(
-                "RustOpen · {} 个文档 · {} 未保存",
-                self.docs.len(),
-                dirty
-            )
+            format!("RustOpen · {} 个文档 · {} 未保存", self.docs.len(), dirty)
         } else {
             String::new()
         };
@@ -3560,7 +3683,11 @@ impl RustOpenApp {
         if !control && !event.keystroke.modifiers.alt && key == "f6" && self.folder.is_some() {
             self.folder_keyboard = true;
             window.focus(&self.focus, cx);
-            self.notify_message("目录键盘导航：↑↓ 选择 · ←→ 折叠/展开 · Enter 打开 · F5 刷新 · Esc 返回正文".to_string(), cx);
+            self.notify_message(
+                "目录键盘导航：↑↓ 选择 · ←→ 折叠/展开 · Enter 打开 · F5 刷新 · Esc 返回正文"
+                    .to_string(),
+                cx,
+            );
             cx.notify();
             return;
         }
@@ -3571,15 +3698,37 @@ impl RustOpenApp {
                 cx.notify();
                 return;
             }
-            if !control && !event.keystroke.modifiers.alt && self.handle_folder_key(key, window, cx) {
+            if !control && !event.keystroke.modifiers.alt && self.handle_folder_key(key, window, cx)
+            {
                 return;
             }
         }
         if self.find.open && self.find_key(event, window, cx) {
             return;
         }
-        // 设置窗口打开时：Ctrl+1..6 直达分页，↑/↓ 顺序切换，Tab 不再逃到编辑器。
+        // 设置窗口打开时：Ctrl+1..7 直达分页，↑/↓ 顺序切换，Tab 不再逃到编辑器。
+        // 外观页只有一组配色选项：方向键直接轮换高亮方案，无需先把焦点移到列表里。
         if self.show_settings {
+            if self.settings_page == SettingsPage::Appearance
+                && !control
+                && !shift
+                && !event.keystroke.modifiers.alt
+                && matches!(key, "up" | "down" | "left" | "right")
+            {
+                let themes = CodeTheme::all();
+                let current = themes
+                    .iter()
+                    .position(|theme| *theme == self.settings.code_theme)
+                    .unwrap_or(0);
+                let next = if matches!(key, "up" | "left") {
+                    (current + themes.len() - 1) % themes.len()
+                } else {
+                    (current + 1) % themes.len()
+                };
+                self.settings.code_theme = themes[next];
+                self.update_settings(window, cx);
+                return;
+            }
             let here = SettingsPage::ALL
                 .iter()
                 .position(|page| *page == self.settings_page)
@@ -4438,21 +4587,16 @@ impl RustOpenApp {
                         let close_others = menu_entity.clone();
                         let close_left = menu_entity.clone();
                         let close_right = menu_entity.clone();
-                        menu.item(
-                            PopupMenuItem::new("复制路径")
-                                .disabled(!has_path)
-                                .on_click(move |_, _, cx| {
-                                    copy_path.update(cx, |app, cx| app.copy_tab_path(index, cx));
-                                }),
-                        )
+                        menu.item(PopupMenuItem::new("复制路径").disabled(!has_path).on_click(
+                            move |_, _, cx| {
+                                copy_path.update(cx, |app, cx| app.copy_tab_path(index, cx));
+                            },
+                        ))
                         .separator()
                         .item(PopupMenuItem::new("关闭").on_click(move |_, _, cx| {
                             close_one.update(cx, |app, cx| {
-                                let targets = tab_close_targets(
-                                    app.docs.len(),
-                                    index,
-                                    TabCloseAction::One,
-                                );
+                                let targets =
+                                    tab_close_targets(app.docs.len(), index, TabCloseAction::One);
                                 app.request_close_tabs(targets, cx);
                             });
                         }))
@@ -4940,12 +5084,8 @@ impl RustOpenApp {
             vh,
         );
         match axis {
-            ScrollAxis::Horizontal => {
-                thumb_geometry(vw, cw, doc.scroll_x, (vw - 16.0).max(24.0))
-            }
-            ScrollAxis::Vertical => {
-                thumb_geometry(vh, ch, doc.scroll_y, (vh - 16.0).max(24.0))
-            }
+            ScrollAxis::Horizontal => thumb_geometry(vw, cw, doc.scroll_x, (vw - 16.0).max(24.0)),
+            ScrollAxis::Vertical => thumb_geometry(vh, ch, doc.scroll_y, (vh - 16.0).max(24.0)),
         }
     }
 
@@ -4964,7 +5104,13 @@ impl RustOpenApp {
         cx.notify();
     }
 
-    fn drag_image_to(&mut self, pointer_x: f32, pointer_y: f32, held: bool, cx: &mut Context<Self>) {
+    fn drag_image_to(
+        &mut self,
+        pointer_x: f32,
+        pointer_y: f32,
+        held: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !held {
             if self.image_scroll_drag.take().is_some() {
                 cx.notify();
@@ -5305,8 +5451,15 @@ impl RustOpenApp {
         cx.notify();
     }
 
-    fn handle_folder_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(folder) = self.folder.as_mut() else { return false };
+    fn handle_folder_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(folder) = self.folder.as_mut() else {
+            return false;
+        };
         let Some(entry) = folder.visible_entry(folder.selected).cloned() else {
             if key == "f5" {
                 self.refresh_folder(cx);
@@ -5317,7 +5470,8 @@ impl RustOpenApp {
         match key {
             "up" | "down" => {
                 folder.move_selection(key == "down");
-                self.folder_scroll.scroll_to_item(folder.selected, ScrollStrategy::Center);
+                self.folder_scroll
+                    .scroll_to_item(folder.selected, ScrollStrategy::Center);
                 cx.notify();
                 true
             }
@@ -5328,7 +5482,8 @@ impl RustOpenApp {
                     if parent != folder.root {
                         if let Some(pos) = folder.visible_pos(parent) {
                             folder.selected = pos;
-                            self.folder_scroll.scroll_to_item(pos, ScrollStrategy::Center);
+                            self.folder_scroll
+                                .scroll_to_item(pos, ScrollStrategy::Center);
                         }
                     }
                 }
@@ -5373,7 +5528,10 @@ impl RustOpenApp {
             .unwrap_or_default();
         let mono_font = self.settings.mono_font.clone();
         let folder_keyboard = self.folder_keyboard;
-        let row_sizes = std::rc::Rc::new(vec![size(px(self.folder_width), px(22.0)); folder.visible_len()]);
+        let row_sizes = std::rc::Rc::new(vec![
+            size(px(self.folder_width), px(22.0));
+            folder.visible_len()
+        ]);
         let row_entity = entity.clone();
         let list = v_virtual_list(
             entity.clone(),
@@ -5430,7 +5588,9 @@ impl RustOpenApp {
                                 .cursor_pointer()
                                 .text_xs()
                                 .text_color(color)
-                                .when(is_active || is_selected, |el| el.bg(theme.colors.list_hover))
+                                .when(is_active || is_selected, |el| {
+                                    el.bg(theme.colors.list_hover)
+                                })
                                 .hover(|style| style.bg(theme.colors.list_hover))
                                 .child(
                                     div()
@@ -5602,8 +5762,7 @@ impl RustOpenApp {
                 body
             }
         };
-        let (inline_foreground, inline_background) =
-            look::inline_code_colors(self.settings.ui_theme);
+        let (inline_foreground, inline_background) = look::inline_code_colors();
         let inline_code = StyleRefinement::default()
             .text_color(inline_foreground)
             .bg(inline_background);
@@ -5713,7 +5872,7 @@ impl RustOpenApp {
             );
 
         if dirty {
-            // 未保存只在状态栏留一个朱红小点，不用文字吵闹。
+            // 未保存只在状态栏留一个冷白小点，不用文字吵闹。
             bar = bar.child(
                 div()
                     .w(px(6.0))
@@ -5932,174 +6091,154 @@ impl RustOpenApp {
 
     // ------------------------------------------------------------- 设置窗口
 
-    /// 设置窗口：左栏导航 + 右栏单页表单。
+    /// 设置窗口：SpaceX 夜间双栏面板，取自 `DESIGN-spacex.md` 与 RustShell 参考实现。
     ///
-    /// 布局取舍（性能与体验各让一步的地方）：
-    /// - 固定 904×624，不随窗口尺寸抖动；正文只构建**当前页**，单帧元素数从
-    ///   「全部设置项堆在一列」降到「一屏十来个」，切页即换子树；
-    /// - 标题栏与操作栏常驻，正文独立滚动：`完成` 永远在原地，不用滚到底；
-    /// - 每一行都是「标签 + 一句解释 + 右侧控件」：开关用 Switch，互斥选项用
-    ///   分段按钮，配色用带真实色板的单选行，字号用步进器 —— 一眼能扫、一击能改。
+    /// - 窗口铺满纯黑遮罩，中央是 904×720 上限的描边面板；左栏固定品牌与竖排分页；
+    /// - 右栏是 56px Inter ExtraBold 全大写标题 + 冷白中文说明，关闭是幽灵胶囊；
+    /// - 外观页左列是可选项，右列是占据剩余空间的实时高亮编辑器预览；
+    /// - 底栏用发丝线与正文分开，重置是安静的文字操作，完成是白描边幽灵胶囊；
+    /// - 小窗口只受屏幕尺寸限制，正文始终可以独立纵向滚动。
     fn settings_panel(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
         let page = self.settings_page;
+        let night = rgb(look::CANVAS_NIGHT);
+        let hairline = rgb(look::HAIRLINE_ON_DARK);
+        let white = rgb(look::ON_PRIMARY);
+        let cool_white = rgb(look::ON_PRIMARY_MUTE);
+        let display_index = SettingsPage::ALL
+            .iter()
+            .position(|item| *item == page)
+            .unwrap_or(0);
+        let rail = settings_rail(entity, page);
 
-        let rail = div()
-            .w(px(212.0))
-            .h_full()
-            .flex_shrink_0()
+        let masthead = div()
             .flex()
-            .flex_col()
-            .bg(theme.colors.sidebar)
-            .border_r_1()
-            .border_color(theme.colors.border)
+            .items_start()
+            .justify_between()
+            .gap_4()
+            .flex_shrink_0()
+            .px(px(28.0))
+            .pt(px(24.0))
+            .pb(px(16.0))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
-                    .px_4()
-                    .pt_4()
-                    .pb_4()
-                    .child(div().text_lg().child("设置"))
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.0))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.colors.muted_foreground)
-                            .child("改动即时生效并自动保存"),
-                    ),
-            )
-            .child(
-                div().flex().flex_col().gap(px(2.0)).px_2().children(
-                    SettingsPage::ALL
-                        .iter()
-                        .map(|item| settings_nav_item(&theme, entity, *item, *item == page)),
-                ),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .px_4()
-                    .pt_3()
-                    .pb_4()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.colors.muted_foreground)
-                            .child(format!("RustOpen {}", env!("CARGO_PKG_VERSION"))),
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(cool_white)
+                            .whitespace_nowrap()
+                            .child(format!(
+                                "RUSTOPEN  /  SETTINGS  /  {:02}",
+                                display_index + 1
+                            )),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.colors.muted_foreground)
-                            .child("Esc 关闭 · ↑↓ 或 Ctrl 1–7 分页"),
-                    ),
-            );
-
-        let header = div()
-            .h(px(56.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_4()
-            .px_5()
-            .border_b_1()
-            .border_color(theme.colors.border)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(div().text_base().child(page.label()))
+                            .text_size(px(52.0))
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .line_height(px(56.0))
+                            .text_color(white)
+                            .whitespace_nowrap()
+                            .child(settings_title_en(page)),
+                    )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.colors.muted_foreground)
+                            .text_size(px(13.0))
+                            .line_height(px(18.0))
+                            .text_color(cool_white)
                             .child(page.hint()),
                     ),
             )
             .child({
                 let entity = entity.clone();
-                Button::new("settings-close")
-                    .label("✕")
-                    .small()
-                    .ghost()
-                    .on_click(move |_, _, cx| {
-                        entity.update(cx, |app, cx| {
-                            app.show_settings = false;
-                            cx.notify();
-                        });
-                    })
+                spacex_pill("settings-close", "关闭 · ESC", move |_, cx| {
+                    entity.update(cx, |app, cx| {
+                        app.show_settings = false;
+                        cx.notify();
+                    });
+                })
             });
 
         let body = self.settings_page_body(entity, cx);
+        let content = if page == SettingsPage::Appearance {
+            div().flex_1().min_h_0().child(body).into_any_element()
+        } else {
+            div()
+                .id("settings-form-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .px(px(28.0))
+                .pb(px(24.0))
+                .child(body)
+                .into_any_element()
+        };
 
         let footer = div()
-            .h(px(58.0))
+            .h(px(64.0))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
             .gap_4()
-            .px_5()
+            .px(px(28.0))
             .border_t_1()
-            .border_color(theme.colors.border)
-            .bg(theme.colors.sidebar)
-            .child(kbd(&theme, "Ctrl ,", "随时打开设置"))
+            .border_color(hairline)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.0))
+                    .child(div().size(px(6.0)).rounded_full().bg(white))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(cool_white)
+                            .whitespace_nowrap()
+                            .child("改动即时生效 · 自动保存"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .when(page == SettingsPage::Appearance, |this| {
+                        this.child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(cool_white)
+                                .whitespace_nowrap()
+                                .mr(px(8.0))
+                                .child("↑ ↓  切换配色"),
+                        )
+                    })
                     .when(page != SettingsPage::Keys, |this| {
                         let entity = entity.clone();
-                        this.child(
-                            Button::new("settings-reset")
-                                .label("恢复本页默认")
-                                .small()
-                                .ghost()
-                                .on_click(move |_, window, cx| {
-                                    entity
-                                        .update(cx, |app, cx| app.reset_settings_page(window, cx));
-                                }),
-                        )
+                        this.child(spacex_text_action(
+                            "settings-reset",
+                            "恢复本页默认",
+                            move |window, cx| {
+                                entity.update(cx, |app, cx| app.reset_settings_page(window, cx));
+                            },
+                        ))
                     })
                     .child({
                         let entity = entity.clone();
-                        Button::new("settings-done")
-                            .label("完成")
-                            .small()
-                            .primary()
-                            .on_click(move |_, _, cx| {
-                                entity.update(cx, |app, cx| {
-                                    app.show_settings = false;
-                                    cx.notify();
-                                });
-                            })
+                        spacex_pill("settings-done", "完成", move |_, cx| {
+                            entity.update(cx, |app, cx| {
+                                app.show_settings = false;
+                                cx.notify();
+                            });
+                        })
                     }),
             );
-
-        let column = div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .child(header)
-            .child(
-                div().flex_1().min_h_0().child(
-                    div()
-                        .h_full()
-                        .overflow_y_scrollbar()
-                        .id(format!("settings-scroll-{}", page.label()))
-                        .child(div().px_5().py_4().flex().flex_col().gap_4().child(body)),
-                ),
-            )
-            .child(footer);
 
         div()
             .absolute()
@@ -6109,96 +6248,57 @@ impl RustOpenApp {
             .flex()
             .items_center()
             .justify_center()
-            .p_6()
-            .bg(theme.colors.overlay)
+            .bg(night)
+            .font_family(look::FONT_DISPLAY)
+            .text_color(white)
             .child(
                 div()
-                    .w(px(904.0))
-                    // 主题一路加到六套、代码配色到八项，外观页越排越长，
-                    // 抬到 720 才不用先滚动就能看见「当前配色速览」。
-                    .h(px(720.0))
-                    .max_w_full()
-                    .max_h_full()
+                    .id("settings-sheet")
+                    .w_full()
+                    .max_w(px(904.0))
+                    .h_full()
+                    .max_h(px(720.0))
                     .flex()
-                    .overflow_hidden()
-                    .rounded_lg()
+                    .flex_col()
+                    .rounded(px(4.0))
                     .border_1()
-                    .border_color(theme.colors.border)
-                    .bg(theme.colors.popover)
-                    .child(rail)
-                    .child(column),
+                    .border_color(hairline)
+                    .bg(night)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .child(rail)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .bg(night)
+                                    .child(masthead)
+                                    .child(content),
+                            ),
+                    )
+                    .child(footer),
             )
             .into_any_element()
     }
-
     /// 只构建当前页的表单内容。
     fn settings_page_body(&self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let s = &self.settings;
-        let dark = s.ui_theme.is_dark();
         let mut groups: Vec<AnyElement> = Vec::new();
 
         match self.settings_page {
             SettingsPage::Appearance => {
-                let theme_labels: Vec<&'static str> =
-                    UiTheme::all().iter().map(|mode| mode.label()).collect();
-                let chosen = UiTheme::all()
-                    .iter()
-                    .position(|mode| *mode == s.ui_theme)
-                    .unwrap_or(0);
-                groups.push(settings_group(
-                    &theme,
-                    Some("界面主题"),
-                    vec![settings_row(
-                        &theme,
-                        "主题模式",
-                        Some(format!("{} · {}", s.ui_theme.label(), s.ui_theme.hint()).into()),
-                        segmented(
-                            &theme,
-                            "ui-theme",
-                            entity,
-                            &theme_labels,
-                            chosen,
-                            |app, index| app.settings.ui_theme = UiTheme::all()[index],
-                        ),
-                    )],
-                ));
-
-                let rows = CodeTheme::all()
-                    .iter()
-                    .map(|scheme| {
-                        let scheme = *scheme;
-                        let selected = s.code_theme == scheme;
-                        settings_choice(
-                            &theme,
-                            entity,
-                            format!("code-theme-{}", scheme.label()),
-                            scheme.label(),
-                            selected,
-                            code_swatch(&theme, codetheme::swatches(scheme, dark)),
-                            move |app| app.settings.code_theme = scheme,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                groups.push(settings_group(&theme, Some("代码配色"), rows));
-
-                groups.push(settings_group(
-                    &theme,
-                    Some("当前配色速览"),
-                    vec![div()
-                        .px_3()
-                        .py_3()
-                        .flex()
-                        .items_end()
-                        .gap_3()
-                        .child(palette_chip(&theme, "背景", theme.colors.background))
-                        .child(palette_chip(&theme, "文字", theme.colors.foreground))
-                        .child(palette_chip(&theme, "边框", theme.colors.border))
-                        .child(palette_chip(&theme, "强调", theme.colors.accent))
-                        .into_any_element()],
-                ));
+                // 主题模式已经取消。这里不构建通用表单，而是把整块右栏交给
+                // 「选项列表 + 实时语法高亮预览」，让配色本身成为页面的主体。
+                return appearance_settings_body(&theme, entity, s.code_theme);
             }
-
             SettingsPage::Typography => {
                 // 字体候选少则四五个、多则几百个，逐个点 ‹ › 是折磨：换成可搜索下拉。
                 let mono_font = match self.font_select.clone() {
@@ -6872,7 +6972,7 @@ impl RustOpenApp {
         div()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_6()
             .children(groups)
             .into_any_element()
     }
@@ -7103,7 +7203,11 @@ impl RustOpenApp {
             .into_any_element()
     }
 
-    fn close_behavior_dialog(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+    fn close_behavior_dialog(
+        &mut self,
+        entity: &Entity<Self>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
         let minimize = entity.clone();
         let quit = entity.clone();
@@ -7180,7 +7284,11 @@ impl RustOpenApp {
             .into_any_element()
     }
 
-    fn save_conflict_dialog(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+    fn save_conflict_dialog(
+        &mut self,
+        entity: &Entity<Self>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
         let Some(index) = self.save_conflict else {
             return div().into_any_element();
@@ -7269,7 +7377,11 @@ impl RustOpenApp {
             .into_any_element()
     }
 
-    fn replace_limit_dialog(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+    fn replace_limit_dialog(
+        &mut self,
+        entity: &Entity<Self>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
         let Some(_) = self.replace_confirm else {
             return div().into_any_element();
@@ -7526,9 +7638,10 @@ impl Render for RustOpenApp {
                         }
                     })
                     .children(folder_panel)
-                    .when(self.outline_open && !image_active && !compare_active, |el| {
-                        el.child(self.outline_panel(&entity, cx))
-                    })
+                    .when(
+                        self.outline_open && !image_active && !compare_active,
+                        |el| el.child(self.outline_panel(&entity, cx)),
+                    )
                     .child(div().flex().flex_1().min_w_0().child(body))
                     // 提示浮层贴右下角：贴在顶部会盖住查找面板，
                     // 贴底部又不会挡住正在读的正文。
@@ -7699,19 +7812,20 @@ where
     }
 }
 
-/// 让 Windows 自绘的标题栏跟随应用的深浅色。
+/// 让 Windows 自绘的标题栏与 SpaceX 夜间画布连成一体。
 ///
-/// GPUI 只画客户区，标题栏由 DWM 画，默认恒为浅色；深色主题下会顶上一条
-/// 白边，割裂得厉害。`DWMWA_USE_IMMERSIVE_DARK_MODE` 在 Win10 1903+ 可用，
-/// 老系统上调用失败也没有副作用，直接忽略。
-fn sync_native_chrome(window: &mut Window, kind: UiTheme) {
+/// GPUI 只画客户区，标题栏由 DWM 画，默认跟随系统浅色；这里恒设为沉浸式
+/// 深色，并把标题栏底色、边框、标题文字分别钉成画布黑、发丝线、纯白。
+/// `DWMWA_USE_IMMERSIVE_DARK_MODE` 在 Win10 1903+ 可用，老系统上调用
+/// 失败也没有副作用，直接忽略。
+fn sync_native_chrome(window: &mut Window) {
     let Some(hwnd) = window_hwnd(window) else {
         return;
     };
 
     let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
-    let (caption, border, text) = look::window_frame(kind);
-    let dark = kind.is_dark();
+    let (caption, border, text) = look::window_frame();
+    let dark = true;
 
     // DWM 的四个属性都是 4 字节整数；COLORREF 是 0x00BBGGRR，
     // 和别处用的 0xRRGGBB 差一次字节序，必须转。
@@ -7770,36 +7884,209 @@ fn kbd(theme: &Theme, keys: &str, label: &str) -> AnyElement {
         .into_any_element()
 }
 
-/// 左栏导航项：高 32，活动项用 2px 朱红竖条 + 面板底色标出来。
-fn settings_nav_item(
-    theme: &Theme,
-    entity: &Entity<RustOpenApp>,
-    page: SettingsPage,
-    active: bool,
+/// 设置标题沿用参考稿的英文全大写大字，右侧副标题仍是中文。
+fn settings_title_en(page: SettingsPage) -> &'static str {
+    match page {
+        SettingsPage::Appearance => "APPEARANCE",
+        SettingsPage::Typography => "TYPOGRAPHY",
+        SettingsPage::Editor => "EDITOR",
+        SettingsPage::Preview => "PREVIEW",
+        SettingsPage::Files => "FILES",
+        SettingsPage::Update => "UPDATES",
+        SettingsPage::Keys => "SHORTCUTS",
+    }
+}
+
+/// SpaceX 幽灵胶囊：40px 高、全圆角、12px 加粗；近黑底 + 1px 纯白描边。
+/// 悬停反白为冷白底黑字。面板里不再使用实心主按钮。
+fn spacex_pill(
+    id: &'static str,
+    label: &'static str,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let entity = entity.clone();
     div()
-        .id(format!("settings-tab-{}", page.label()))
-        .h(px(32.0))
-        .px_2()
+        .id(id)
+        .h(px(40.0))
+        .px(px(20.0))
         .flex()
         .items_center()
-        .gap_2()
-        .rounded_md()
+        .justify_center()
+        .flex_shrink_0()
+        .rounded_full()
+        .border_1()
         .cursor_pointer()
-        .when(active, |this| this.bg(theme.colors.list_active))
-        .hover(|this| this.bg(theme.colors.list_hover))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::BOLD)
+        .bg(rgb(look::CANVAS_NIGHT_SOFT))
+        .border_color(rgb(look::ON_PRIMARY))
+        .text_color(rgb(look::ON_PRIMARY))
+        .hover(|this| {
+            this.bg(rgb(look::CANVAS_COOL))
+                .border_color(rgb(look::CANVAS_COOL))
+            .text_color(rgb(look::INK))
+        })
+        .active(|this| {
+            this.bg(rgb(look::HAIRLINE_ON_LIGHT))
+                .border_color(rgb(look::HAIRLINE_ON_LIGHT))
+                .text_color(rgb(look::INK))
+        })
+        .child(label)
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .into_any_element()
+}
+
+/// 次要操作：无填充、无描边的文字按钮，悬停时才浮出近黑底。
+fn spacex_text_action(
+    id: &'static str,
+    label: &'static str,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .h(px(36.0))
+        .px(px(10.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .text_size(px(12.0))
+        .text_color(rgb(look::ON_PRIMARY_MUTE))
+        .hover(|this| {
+            this.bg(rgb(look::ROW_HOVER))
+                .text_color(rgb(look::ON_PRIMARY))
+        })
+        .child(label)
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .into_any_element()
+}
+
+/// 左栏：小号字标 + 一条短白线 + 竖排编号分页。没有胶囊描边，选中项整行反白。
+fn settings_rail(entity: &Entity<RustOpenApp>, page: SettingsPage) -> AnyElement {
+    let hairline = rgb(look::HAIRLINE_ON_DARK);
+    let white = rgb(look::ON_PRIMARY);
+    let cool_white = rgb(look::ON_PRIMARY_MUTE);
+    div()
+        .w(px(216.0))
+        .flex_shrink_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .bg(rgb(look::CANVAS_NIGHT_SOFT))
+        .border_r_1()
+        .border_color(hairline)
         .child(
             div()
-                .w(px(2.0))
-                .h(px(16.0))
-                .rounded_sm()
-                .when(active, |this| this.bg(theme.colors.accent)),
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .px(px(24.0))
+                .pt(px(26.0))
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .text_color(white)
+                        .whitespace_nowrap()
+                        .child("RUSTOPEN"),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(cool_white)
+                        .whitespace_nowrap()
+                        .child("DESKTOP EDITOR"),
+                )
+                .child(div().mt(px(16.0)).w(px(24.0)).h(px(2.0)).bg(white)),
         )
         .child(
             div()
-                .text_sm()
-                .when(active, |this| this.text_color(theme.colors.foreground))
+                .id("settings-rail-scroll")
+                .mt(px(28.0))
+                .px(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .children(
+                    SettingsPage::ALL
+                        .iter()
+                        .map(|item| settings_nav_item(entity, *item, *item == page)),
+                ),
+        )
+        .child(
+            div()
+                .mt_auto()
+                .px(px(24.0))
+                .pb(px(22.0))
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .child(div().size(px(5.0)).rounded_full().bg(white))
+                .child(
+                    div()
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(cool_white)
+                        .whitespace_nowrap()
+                        .child("SPACEX NIGHT"),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 设置分页：44px 整行点击区，编号靠左、名称紧随其后；选中反白为冷白底黑字。
+fn settings_nav_item(entity: &Entity<RustOpenApp>, page: SettingsPage, active: bool) -> AnyElement {
+    let entity = entity.clone();
+    let index = SettingsPage::ALL
+        .iter()
+        .position(|item| *item == page)
+        .unwrap_or(0)
+        + 1;
+    div()
+        .id(format!("settings-tab-{}", page.label()))
+        .w_full()
+        .h(px(44.0))
+        .px(px(14.0))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .bg(if active {
+            rgb(look::CANVAS_COOL)
+        } else {
+            rgb(look::CANVAS_NIGHT_SOFT)
+        })
+        .text_color(if active {
+            rgb(look::INK)
+        } else {
+            rgb(look::ON_PRIMARY_MUTE)
+        })
+        .hover(move |this| {
+            if active {
+                this
+            } else {
+                this.bg(rgb(look::ROW_HOVER))
+                    .text_color(rgb(look::ON_PRIMARY))
+            }
+        })
+        .child(
+            div()
+                .text_size(px(10.0))
+                .font_weight(FontWeight::BOLD)
+                .opacity(0.58)
+                .child(format!("{:02}", index)),
+        )
+        .child(
+            div()
+                .text_size(px(14.0))
+                .font_weight(if active {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
                 .child(page.label()),
         )
         .on_click(move |_, _, cx| {
@@ -7812,7 +8099,6 @@ fn settings_nav_item(
         })
         .into_any_element()
 }
-
 /// 「默认程序」这一行的说明：Windows 的默认程序是系统决定的事，我们只能注册
 /// 能力、把用户送到设置页，然后把实际生效的结果读回来给用户看。
 fn default_app_hint() -> String {
@@ -7826,44 +8112,49 @@ fn default_app_hint() -> String {
     format!("已接管 {total} 个里的 {own} 个（其余归别的程序）")
 }
 
-/// 一组设置：一张卡片，行与行之间插一条 1px 细线，行自己不带边框。
-fn settings_group(theme: &Theme, title: Option<&'static str>, rows: Vec<AnyElement>) -> AnyElement {
-    let mut card = div()
-        .rounded_md()
-        .border_1()
-        .border_color(theme.colors.border)
-        .overflow_hidden()
+/// 一组设置：小号加粗的分组眉题 + 一块近黑薄片，行与行之间插一条发丝线。
+///
+/// 眉题不再铺灰底：SpaceX 只让文字自己站住，容器用 1px 发丝线和 4px 圆角。
+fn settings_group(
+    _theme: &Theme,
+    title: Option<&'static str>,
+    rows: Vec<AnyElement>,
+) -> AnyElement {
+    let hairline = rgb(look::HAIRLINE_ON_DARK);
+    let mut sheet = div()
         .flex()
-        .flex_col();
-
-    if let Some(title) = title {
-        card = card.child(
-            div()
-                .px_3()
-                .py_2()
-                .bg(theme.colors.muted)
-                .text_xs()
-                .text_color(theme.colors.muted_foreground)
-                .child(title),
-        );
-        if !rows.is_empty() {
-            card = card.child(div().h(px(1.0)).flex_shrink_0().bg(theme.colors.border));
-        }
-    }
+        .flex_col()
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(hairline)
+        .bg(rgb(look::CANVAS_NIGHT_SOFT))
+        .overflow_hidden();
 
     for (index, row) in rows.into_iter().enumerate() {
         if index > 0 {
-            card = card.child(div().h(px(1.0)).flex_shrink_0().bg(theme.colors.border));
+            sheet = sheet.child(div().h(px(1.0)).flex_shrink_0().bg(hairline));
         }
-        card = card.child(row);
+        sheet = sheet.child(row);
     }
 
-    card.into_any_element()
+    let mut group = div().flex().flex_col().gap(px(10.0));
+    if let Some(title) = title {
+        group = group.child(
+            div()
+                .px(px(2.0))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::BOLD)
+                .line_height(px(16.0))
+                .text_color(rgb(look::ON_PRIMARY_MUTE))
+                .child(title),
+        );
+    }
+    group.child(sheet).into_any_element()
 }
 
 /// 一行设置：左边「标签 + 一句解释」，右边控件。
 fn settings_row(
-    theme: &Theme,
+    _theme: &Theme,
     label: &'static str,
     desc: Option<SharedString>,
     control: impl IntoElement,
@@ -7873,19 +8164,23 @@ fn settings_row(
         .items_center()
         .justify_between()
         .gap_4()
-        .min_h(px(44.0))
-        .px_3()
-        .py_2()
+        .min_h(px(50.0))
+        .pl(px(14.0))
+        .pr(px(10.0))
+        .py(px(10.0))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .flex_1()
-                .gap(px(1.0))
+                .gap(px(3.0))
                 .min_w_0()
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::BOLD)
+                        .line_height(px(20.0))
+                        .text_color(rgb(look::ON_PRIMARY))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .child(label),
@@ -7893,9 +8188,10 @@ fn settings_row(
                 .when_some(desc, |this, desc| {
                     this.child(
                         div()
-                            .text_xs()
-                            .text_color(theme.colors.muted_foreground)
-                            .max_w(px(268.0))
+                            .text_size(px(12.0))
+                            .line_height(px(17.0))
+                            .text_color(rgb(look::ON_PRIMARY_MUTE))
+                            .max_w(px(420.0))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .child(desc),
@@ -7905,7 +8201,6 @@ fn settings_row(
         .child(div().flex_shrink_0().flex().items_center().child(control))
         .into_any_element()
 }
-
 /// 开关行：Switch 只负责写一个字段，保存与重绘集中在这里。
 fn settings_switch(
     id: &'static str,
@@ -7926,7 +8221,7 @@ fn settings_switch(
 
 /// 互斥选项：分段按钮。索引 → 值由调用方决定。
 fn segmented<F>(
-    theme: &Theme,
+    _theme: &Theme,
     id: &'static str,
     entity: &Entity<RustOpenApp>,
     labels: &[&'static str],
@@ -7936,8 +8231,8 @@ fn segmented<F>(
 where
     F: Fn(&mut RustOpenApp, usize) + 'static,
 {
-    // 分段控件自己画：ButtonGroup 的选中态只写无障碍信息，视觉上分不出选谁。
-    // 轨道用 muted 底，选中项用朱红实心块，两个主题下都一眼看清。
+    // 分段控件自己画：纯黑轨道 + 发丝描边；选中项是冷白胶囊压黑字，
+    // 未选中项是冷白字，悬停提亮到纯白。ButtonGroup 的选中态没有视觉差异。
     let entity = entity.clone();
     let apply = std::rc::Rc::new(apply);
     let mut track = div()
@@ -7946,10 +8241,10 @@ where
         .gap(px(2.0))
         .p(px(2.0))
         .flex_shrink_0()
-        .rounded_md()
+        .rounded_full()
         .border_1()
-        .border_color(theme.colors.border)
-        .bg(theme.colors.muted);
+        .border_color(rgb(look::HAIRLINE_ON_DARK))
+        .bg(rgb(look::CANVAS_NIGHT));
     for (index, label) in labels.iter().enumerate() {
         let is_on = selected == index;
         let entity = entity.clone();
@@ -7957,22 +8252,27 @@ where
         track = track.child(
             div()
                 .id(format!("{id}-{index}"))
-                .h(px(24.0))
-                .px_2()
+                .h(px(28.0))
+                .px_3()
                 .min_w(px(40.0))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded_sm()
+                .rounded_full()
                 .cursor_pointer()
-                .text_xs()
+                .text_size(px(12.0))
                 .when(is_on, |this| {
-                    this.bg(theme.colors.accent)
-                        .text_color(theme.colors.accent_foreground)
+                    this.bg(rgb(look::CANVAS_COOL))
+                        .text_color(rgb(look::INK))
+                        .font_weight(FontWeight::BOLD)
                 })
                 .when(!is_on, |this| {
-                    this.text_color(theme.colors.muted_foreground)
-                        .hover(|this| this.text_color(theme.colors.foreground))
+                    this.text_color(rgb(look::ON_PRIMARY_MUTE))
+                        .font_weight(FontWeight::NORMAL)
+                        .hover(|this| {
+                            this.bg(rgb(look::ROW_HOVER))
+                                .text_color(rgb(look::ON_PRIMARY))
+                        })
                 })
                 .child(*label)
                 .on_click(move |_, window, cx| {
@@ -7986,11 +8286,226 @@ where
     track.into_any_element()
 }
 
-/// 配色单选项：左侧活动点 + 名称，右侧真实色板缩略。
-fn settings_choice(
+/// 外观页正文：左列选代码配色，右列是一块会随选择即时换色的真实编辑器预览。
+///
+/// 这是整页唯一的功能区。界面自身固定为 SpaceX Night，不再出现主题模式、深浅分段
+/// 或第二组「设置外观」控件；静态界面色板退到预览下方，只作一句说明的注脚。
+fn appearance_settings_body(
     theme: &Theme,
     entity: &Entity<RustOpenApp>,
+    selected: CodeTheme,
+) -> AnyElement {
+    let hairline = rgb(look::HAIRLINE_ON_DARK);
+    let white = rgb(look::ON_PRIMARY);
+    let cool_white = rgb(look::ON_PRIMARY_MUTE);
+
+    let rows = CodeTheme::all()
+        .iter()
+        .enumerate()
+        .map(|(index, scheme)| {
+            let scheme = *scheme;
+            settings_choice(
+                entity,
+                format!("code-theme-{}", scheme.label()),
+                index + 1,
+                scheme.label(),
+                selected == scheme,
+                code_swatch(codetheme::swatches(scheme, true)),
+                move |app| app.settings.code_theme = scheme,
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let options = div()
+        .w(px(272.0))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(white)
+                        .child("代码配色"),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(cool_white)
+                        .child(format!("{:02} OPTIONS", CodeTheme::all().len())),
+                ),
+        )
+        .child(
+            div()
+                .mt(px(5.0))
+                .text_size(px(11.0))
+                .line_height(px(16.0))
+                .text_color(cool_white)
+                .child("选择语法高亮，编辑器即时生效。"),
+        )
+        .child(
+            div()
+                .mt(px(13.0))
+                .flex()
+                .flex_col()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(hairline)
+                .bg(rgb(look::CANVAS_NIGHT_SOFT))
+                .overflow_hidden()
+                .children(rows),
+        )
+        .child(
+            div()
+                .mt(px(12.0))
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .child(div().size(px(4.0)).rounded_full().bg(cool_white))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .line_height(px(16.0))
+                        .text_color(cool_white)
+                        .child("仅影响代码高亮，界面外观保持固定。"),
+                ),
+        );
+
+    let preview = div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(9.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(cool_white)
+                .child("LIVE PREVIEW"),
+        )
+        .child(
+            div()
+                .mt(px(5.0))
+                .flex_shrink_0()
+                .text_size(px(23.0))
+                .font_weight(FontWeight::EXTRA_BOLD)
+                .line_height(px(28.0))
+                .text_color(white)
+                .whitespace_nowrap()
+                .child(selected.label()),
+        )
+        .child(
+            div()
+                .mt(px(2.0))
+                .flex_shrink_0()
+                .text_size(px(10.0))
+                .text_color(cool_white)
+                .child("Rust · 当前配色实景"),
+        )
+        .child(div().mt(px(12.0)).flex_1().min_h(px(216.0)).child(code_preview(theme, selected)))
+        .child(
+            div()
+                .mt(px(13.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(white)
+                                .child("界面外观固定 · SpaceX Night"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .text_color(cool_white)
+                                .child("不随上方代码配色改变"),
+                        ),
+                )
+                .child(fixed_style_swatch()),
+        );
+
+    div()
+        .id("settings-appearance-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scrollbar()
+        .px(px(28.0))
+        .pb(px(22.0))
+        .flex()
+        .gap(px(20.0))
+        .child(options)
+        .child(preview)
+        .into_any_element()
+}
+
+/// 编辑器里实际运行的 Tree-sitter 高亮器给预览源码着色。
+///
+/// 返回每一行的若干 `(行内字节范围, 生效样式)`；未命中的标识符、空白与标点用
+/// `editor.foreground`。每次只算八行示例，不触碰打开文档的编辑器状态。
+fn syntax_runs(code: &'static str, scheme: CodeTheme) -> Vec<Vec<(Range<usize>, HighlightStyle)>> {
+    let mut highlighter = SyntaxHighlighter::new("rust");
+    let rope = Rope::from_str(code);
+    highlighter.update(None, &rope, None);
+    let theme: HighlightTheme = serde_json::from_str(&codetheme::theme_json(scheme, true))
+        .expect("codetheme::theme_json 必须可反序列化为 HighlightTheme");
+    let fallback_fg: Hsla = rgb(codetheme::swatches(scheme, true)[1]).into();
+    let foreground = theme.style.editor_foreground.unwrap_or(fallback_fg);
+    let raw = highlighter.styles(&(0..code.len()), &theme);
+    let mut cells: Vec<Option<HighlightStyle>> = vec![None; code.len()];
+    for (range, style) in raw {
+        for slot in &mut cells[range] {
+            if slot.is_none() {
+                *slot = Some(style);
+            }
+        }
+    }
+
+    let mut lines = Vec::new();
+    let mut line_start = 0;
+    for line in code.split('\n') {
+        let line_end = line_start + line.len();
+        let mut runs = Vec::new();
+        let mut at = line_start;
+        while at < line_end {
+            let mut style = cells[at].unwrap_or_default();
+            if style.color.is_none() {
+                style.color = Some(foreground);
+            }
+            let mut until = at + 1;
+            while until < line_end && cells[until] == cells[at] {
+                until += 1;
+            }
+            runs.push((at - line_start..until - line_start, style));
+            at = until;
+        }
+        lines.push(runs);
+        line_start = line_end + 1;
+    }
+    lines
+}
+
+/// 配色单选项：SpaceX 列表行。选中行反白为冷白底黑字，其余是近黑薄片。
+fn settings_choice(
+    entity: &Entity<RustOpenApp>,
     id: String,
+    index: usize,
     label: &'static str,
     selected: bool,
     preview: AnyElement,
@@ -8003,35 +8518,75 @@ fn settings_choice(
         .flex()
         .items_center()
         .justify_between()
-        .gap_3()
-        .min_h(px(44.0))
-        .px_3()
-        .py_2()
+        .gap_4()
+        .h(px(44.0))
+        .pl(px(12.0))
+        .pr(px(10.0))
         .cursor_pointer()
-        .when(selected, |this| this.bg(theme.colors.list_active))
-        .hover(|this| this.bg(theme.colors.list_hover))
+        .bg(if selected {
+            rgb(look::CANVAS_COOL)
+        } else {
+            rgb(look::CANVAS_NIGHT_SOFT)
+        })
+        .hover(move |this| {
+            if selected {
+                this
+            } else {
+                this.bg(rgb(look::ROW_HOVER))
+            }
+        })
         .child(
             div()
-                .w(px(14.0))
-                .flex_shrink_0()
                 .flex()
                 .items_center()
+                .gap_3()
+                .min_w_0()
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(theme.colors.accent)
-                        .child(if selected { "✓" } else { "" }),
+                        .w(px(20.0))
+                        .flex_shrink_0()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if selected {
+                            rgb(look::INK_MUTE)
+                        } else {
+                            rgb(look::ON_PRIMARY_MUTE)
+                        })
+                        .child(format!("{:02}", index)),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .font_weight(if selected {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if selected {
+                            rgb(look::INK)
+                        } else {
+                            rgb(look::ON_PRIMARY)
+                        })
+                        .whitespace_nowrap()
+                        .child(label),
                 ),
         )
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap_2()
-                .min_w_0()
-                .child(div().text_sm().child(label)),
+                .gap_3()
+                .child(preview)
+                .child(
+                    div()
+                        .w(px(13.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(look::INK))
+                        .child(if selected { "✓" } else { "" }),
+                ),
         )
-        .child(div().flex_shrink_0().child(preview))
         .on_click(move |_, window, cx| {
             entity.update(cx, |app, cx| {
                 apply(app);
@@ -8041,46 +8596,158 @@ fn settings_choice(
         .into_any_element()
 }
 
-/// 代码配色的色板：底色 / 正文 / 关键字 / 字符串。
-/// 配色速览里的一枚色块：色卡 + 名称，用来一句话看懂当前主题。
-fn palette_chip(theme: &Theme, label: &'static str, color: Hsla) -> AnyElement {
+/// 固定界面外观的四枚注脚色样：画布黑 / 薄片近黑 / 冷白 / 发丝线。
+/// 它们只是静态说明，不是按钮、选项或主题开关。
+fn fixed_style_swatch() -> AnyElement {
+    let hairline = rgb(look::HAIRLINE_ON_DARK);
+    let tiles = [
+        look::CANVAS_NIGHT,
+        look::CANVAS_NIGHT_SOFT,
+        look::CANVAS_COOL,
+        look::HAIRLINE_ON_DARK,
+    ];
     div()
         .flex()
+        .items_center()
+        .gap(px(3.0))
+        .flex_shrink_0()
+        .children(tiles.into_iter().map(|hex| {
+            div()
+                .size(px(10.0))
+                .rounded(px(2.0))
+                .border_1()
+                .border_color(hairline)
+                .bg(rgb(hex))
+        }))
+        .into_any_element()
+}
+/// 与编辑器同源的 Rust 示例：关键字、宏、函数、变量、字符串与标点都交给
+/// `SyntaxHighlighter` 实际着色，不再由界面手写某几个 token 的颜色。
+const APPEARANCE_SAMPLE: &str = "fn main() {
+    let language = \"Rust\";
+    let greeting = \"Hello, world!\";
+
+    for ch in greeting.chars() {
+        print!(\"{ch}\");
+    }
+
+    let ready = true;
+    let count: usize = 100;
+    if ready && count > 0 {
+        println!(\"Ready to write.\");
+    }
+}";
+
+/// 当前代码配色的实景预览：真正的编辑器画布 + Tree-sitter 高亮结果。
+/// 选定方案后整块画布、正文、关键字、字符串与字重即时切换。
+fn code_preview(theme: &Theme, scheme: CodeTheme) -> AnyElement {
+    let [canvas, fg, _, _] = codetheme::swatches(scheme, true);
+    let hairline = rgb(look::HAIRLINE_ON_DARK);
+    let mono = theme.mono_font_family.clone();
+    let highlighted = syntax_runs(APPEARANCE_SAMPLE, scheme);
+    let lines: Vec<&'static str> = APPEARANCE_SAMPLE.lines().collect();
+
+    div()
+        .size_full()
+        .flex()
         .flex_col()
-        .flex_1()
-        .gap_1()
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(hairline)
+        .bg(rgb(canvas))
+        .overflow_hidden()
         .child(
             div()
-                .h(px(28.0))
-                .w_full()
-                .rounded_sm()
-                .border_1()
-                .border_color(theme.colors.border)
-                .bg(color),
+                .h(px(36.0))
+                .flex_shrink_0()
+                .px(px(14.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(hairline)
+                .child(
+                    div()
+                        .font_family(mono.clone())
+                        .text_size(px(11.0))
+                        .text_color(rgb(fg))
+                        .child("main.rs"),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(fg))
+                        .opacity(0.54)
+                        .child("RUST  /  UTF-8"),
+                ),
         )
         .child(
             div()
-                .text_xs()
-                .text_color(theme.colors.muted_foreground)
-                .child(label),
+                .p(px(14.0))
+                .flex()
+                .flex_col()
+                .children(highlighted.into_iter().enumerate().map(|(line_index, runs)| {
+                    let source = lines.get(line_index).copied().unwrap_or("");
+                    div()
+                        .h(px(21.0))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(23.0))
+                                .flex_shrink_0()
+                                .text_size(px(10.0))
+                                .text_color(rgb(fg))
+                                .opacity(0.30)
+                                .child(format!("{:02}", line_index + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .font_family(mono.clone())
+                                .text_size(px(12.0))
+                                .line_height(px(21.0))
+                                .children(runs.into_iter().map(|(range, style)| {
+                                    let mut span =
+                                        div().child(source[range].to_string());
+                                    if let Some(color) = style.color {
+                                        span = span.text_color(color);
+                                    }
+                                    if let Some(weight) = style.font_weight {
+                                        span = span.font_weight(weight);
+                                    }
+                                    if style.font_style == Some(FontStyle::Italic) {
+                                        span = span.italic();
+                                    }
+                                    span
+                                })),
+                        )
+                })),
         )
         .into_any_element()
 }
 
-fn code_swatch(theme: &Theme, colors: [u32; 4]) -> AnyElement {
+/// 代码配色的色板：底色 / 正文 / 关键字 / 字符串。
+fn code_swatch(colors: [u32; 4]) -> AnyElement {
     div()
-        .w(px(56.0))
-        .h(px(26.0))
+        .w(px(48.0))
+        .h(px(22.0))
         .flex_shrink_0()
         .flex()
-        .rounded_sm()
+        .rounded(px(3.0))
         .overflow_hidden()
         .border_1()
-        .border_color(theme.colors.border)
+        .border_color(rgb(look::HAIRLINE_ON_DARK))
         .child(div().flex_1().bg(rgb(colors[0])))
-        .child(div().w(px(10.0)).bg(rgb(colors[1])))
-        .child(div().w(px(10.0)).bg(rgb(colors[2])))
-        .child(div().w(px(10.0)).bg(rgb(colors[3])))
+        .child(div().w(px(8.0)).bg(rgb(colors[1])))
+        .child(div().w(px(8.0)).bg(rgb(colors[2])))
+        .child(div().w(px(8.0)).bg(rgb(colors[3])))
         .into_any_element()
 }
 
@@ -8377,5 +9044,47 @@ mod language_tests {
         // 用户明确关掉后台常驻，就照旧关窗即退。
         assert_eq!(close_action(false, false), CloseAction::Quit);
         assert_eq!(close_action(true, false), CloseAction::Quit);
+    }
+
+    #[test]
+    fn appearance_preview_uses_real_rust_highlighting_for_every_scheme() {
+        use super::{syntax_runs, APPEARANCE_SAMPLE};
+        use crate::settings::CodeTheme;
+
+        let lines: Vec<&str> = APPEARANCE_SAMPLE.lines().collect();
+        assert_eq!(lines.len(), 14);
+        for scheme in CodeTheme::all() {
+            let runs = syntax_runs(APPEARANCE_SAMPLE, *scheme);
+            assert_eq!(runs.len(), lines.len(), "{scheme:?} 行数应保持不变");
+            for (line, spans) in lines.iter().zip(&runs) {
+                let mut at = 0;
+                for (range, style) in spans {
+                    assert_eq!(range.start, at, "{scheme:?} 的样式区间不能留缝或重叠");
+                    assert!(range.end > range.start);
+                    assert!(style.color.is_some(), "{scheme:?} 每个片段必须有生效前景色");
+                    at = range.end;
+                }
+                assert_eq!(at, line.len(), "{scheme:?} 的样式必须覆盖整行文字");
+            }
+
+            // `fn` 应被识别为关键字，`"Rust"` 应被识别为字符串；两者与正文有区分。
+            let plain = syntax_runs("plain", *scheme)
+                .remove(0)
+                .first()
+                .and_then(|(_, style)| style.color)
+                .expect("正文必须有前景色");
+            let fn_color = runs[0]
+                .iter()
+                .find(|(range, _)| &lines[0][range.clone()] == "fn")
+                .and_then(|(_, style)| style.color);
+            let string_color = runs[1]
+                .iter()
+                .find(|(range, _)| &lines[1][range.clone()] == "\"Rust\"")
+                .and_then(|(_, style)| style.color);
+            assert!(fn_color.is_some(), "{scheme:?} 应能给 fn 关键字着色");
+            assert!(string_color.is_some(), "{scheme:?} 应能给字符串着色");
+            assert_ne!(fn_color, Some(plain), "{scheme:?} 关键字应与正文有区分");
+            assert_ne!(string_color, Some(plain), "{scheme:?} 字符串应与正文有区分");
+        }
     }
 }

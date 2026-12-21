@@ -7,96 +7,6 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// Colour scheme of the application chrome.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum UiTheme {
-    /// White surfaces with a vermilion accent.
-    Light,
-    /// Graphite surfaces with the same accent.
-    Dark,
-    /// Claude：奶油纸底 + 珊瑚强调 + 暖墨文字，取自 Anthropic 的品牌色板。
-    Claude,
-    /// Apple：纯白纸面 + parchment 侧栏 + 单一 Action Blue，取自 Apple 的设计语言。
-    Apple,
-    /// SpaceX：纯黑画布 + 白字 + hairline，全系统没有第二支强调色。
-    #[serde(rename = "spacex", alias = "space-x")]
-    SpaceX,
-    /// DeepSeek：论文纸底色 + 磨砂蓝面板，钴蓝只出现在该出现的地方。
-    #[serde(rename = "deepseek", alias = "deep-seek")]
-    DeepSeek,
-}
-
-impl Default for UiTheme {
-    fn default() -> Self {
-        UiTheme::Light
-    }
-}
-
-impl UiTheme {
-    /// 分段按钮上的短标签；详细说明放在设置行的副标题里。
-    pub fn label(self) -> &'static str {
-        match self {
-            UiTheme::Light => "浅色",
-            UiTheme::Dark => "深色",
-            UiTheme::Claude => "Claude",
-            UiTheme::Apple => "Apple",
-            UiTheme::SpaceX => "SpaceX",
-            UiTheme::DeepSeek => "DeepSeek",
-        }
-    }
-
-    /// 一到两句话说明这套配色，选谁就看这段。
-    pub fn hint(self) -> &'static str {
-        match self {
-            UiTheme::Light => "白底 + 朱红强调，最接近系统默认应用",
-            UiTheme::Dark => "石墨底 + 朱红强调，夜里不刺眼",
-            UiTheme::Claude => "奶油纸底 + 珊瑚强调，像一页稿纸",
-            UiTheme::Apple => "纯白纸面 + 单一 Action Blue，像官网产品页",
-            UiTheme::SpaceX => "纯黑画布 + 白字，只有明度没有色相",
-            UiTheme::DeepSeek => "雾蓝面板 + 钴蓝强调，安静的实验室前台",
-        }
-    }
-
-    /// 原生标题栏、滚动条等系统元素是否按深色处理。
-    pub fn is_dark(self) -> bool {
-        matches!(self, UiTheme::Dark | UiTheme::SpaceX)
-    }
-
-    /// 强调色的 RGB。Claude 用 Anthropic 珊瑚 #CC785C，Apple 用 Action Blue #0066CC，
-    /// DeepSeek 用品牌钴蓝 #4176E6（官网上只供发送键与激活的 chip 使用，这里同样克制），
-    /// SpaceX 没有品牌色，直接拿白当强调（配黑字，见 `accent_foreground`）。
-    pub fn accent(self) -> u32 {
-        match self {
-            UiTheme::Claude => 0xCC785C,
-            UiTheme::Apple => 0x0066CC,
-            UiTheme::DeepSeek => 0x4176E6,
-            UiTheme::SpaceX => 0xFFFFFF,
-            _ => 0xD1441A,
-        }
-    }
-
-    /// 压在强调色上面的前景色。多数主题强调色是深色，用白字；
-    /// SpaceX 的强调是纯白，必须换黑字，否则白底白字。
-    pub fn accent_foreground(self) -> u32 {
-        match self {
-            UiTheme::SpaceX => 0x000000,
-            _ => 0xFFFFFF,
-        }
-    }
-
-    pub fn all() -> &'static [UiTheme] {
-        &[
-            UiTheme::Light,
-            UiTheme::Dark,
-            UiTheme::Claude,
-            UiTheme::Apple,
-            UiTheme::SpaceX,
-            UiTheme::DeepSeek,
-        ]
-    }
-}
-
 /// Syntax palette used by the editor and by fenced code blocks in previews.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -193,7 +103,6 @@ impl ImageBackdrop {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub ui_theme: UiTheme,
     pub code_theme: CodeTheme,
     /// Font family used for code, both in the editor and in previews.
     pub mono_font: String,
@@ -246,7 +155,6 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            ui_theme: UiTheme::default(),
             code_theme: CodeTheme::default(),
             mono_font: "Consolas".to_string(),
             mono_size: 13.5,
@@ -441,15 +349,14 @@ impl Settings {
         // 更新源是用户手填的，只接受 http/https；写错时回落内置地址，
         // 而不是让 WinHTTP 报一个看不懂的错误。
         let source = self.update_source.trim().to_string();
-        self.update_source = if source.is_empty()
-            || source.starts_with("https://")
-            || source.starts_with("http://")
-        {
-            source
-        } else {
-            crate::logging::warn(&format!("更新源必须是 http(s) 地址，忽略：{source}"));
-            String::new()
-        };
+        self.update_source =
+            if source.is_empty() || source.starts_with("https://") || source.starts_with("http://")
+            {
+                source
+            } else {
+                crate::logging::warn(&format!("更新源必须是 http(s) 地址，忽略：{source}"));
+                String::new()
+            };
         self.update_skipped = self.update_skipped.trim().to_string();
     }
 
@@ -475,7 +382,11 @@ impl Settings {
             .iter()
             .filter(|face| face.monospaced)
             .map(|face| face.family.as_str())
-            .filter(|family| !MONO_FONT_CHOICES.iter().any(|n| n.eq_ignore_ascii_case(family)))
+            .filter(|family| {
+                !MONO_FONT_CHOICES
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(family))
+            })
             .collect();
         monospaced.sort_by_key(|f| f.to_lowercase());
         for family in monospaced {
@@ -532,7 +443,8 @@ pub mod sysfont {
     fn read_faces() -> Vec<Face> {
         use windows::Win32::Foundation::LPARAM;
         use windows::Win32::Graphics::Gdi::{
-            CreateCompatibleDC, DEFAULT_CHARSET, DeleteDC, EnumFontFamiliesExW, LOGFONTW, TEXTMETRICW,
+            CreateCompatibleDC, DeleteDC, EnumFontFamiliesExW, DEFAULT_CHARSET, LOGFONTW,
+            TEXTMETRICW,
         };
 
         // GDI 回调拿到的家族名是 Unicode 的（中文系统上就是「微软雅黑」这类
@@ -727,7 +639,8 @@ mod tests {
     #[test]
     fn retired_contrast_theme_reads_back_as_warm() {
         // 「高对比」已下线，老配置里写的 contrast 不能把整份设置变成损坏文件。
-        let s: Settings = serde_json::from_str(r#"{"code_theme":"contrast","tab_size":8}"#).unwrap();
+        let s: Settings =
+            serde_json::from_str(r#"{"code_theme":"contrast","tab_size":8}"#).unwrap();
         assert_eq!(s.code_theme, CodeTheme::Warm);
         assert_eq!(s.tab_size, 8);
     }
@@ -751,88 +664,43 @@ mod tests {
     }
 
     #[test]
-    fn apple_theme_is_selectable_and_round_trips() {
-        // 新主题必须能被写进 JSON、再读回来，否则重启后会被打回浅色。
-        let s: Settings = serde_json::from_str(r#"{"ui_theme":"apple","code_theme":"apple"}"#)
-            .expect("apple 必须是合法取值");
-        assert_eq!(s.ui_theme, UiTheme::Apple);
-        assert_eq!(s.code_theme, CodeTheme::Apple);
-        let text = serde_json::to_string(&s).unwrap();
-        let back: Settings = serde_json::from_str(&text).unwrap();
-        assert_eq!(back.ui_theme, UiTheme::Apple);
-        assert_eq!(back.code_theme, CodeTheme::Apple);
+    fn every_code_theme_round_trips() {
+        for theme in CodeTheme::all() {
+            let text = serde_json::to_string(&theme).unwrap();
+            let back: CodeTheme = serde_json::from_str(&text).unwrap();
+            assert_eq!(back, *theme, "代码配色 {theme:?} 必须能原样存盘并读回");
+        }
+        let spacex: Settings = serde_json::from_str(r#"{"code_theme":"space-x"}"#).unwrap();
+        assert_eq!(spacex.code_theme, CodeTheme::SpaceX);
     }
 
     #[test]
-    fn claude_theme_is_selectable_and_round_trips() {
-        // 新主题必须能被写进 JSON、再读回来，否则重启后会被打回浅色。
-        let s: Settings = serde_json::from_str(r#"{"ui_theme":"claude","code_theme":"claude"}"#)
-            .expect("claude 必须是合法取值");
-        assert_eq!(s.ui_theme, UiTheme::Claude);
-        assert_eq!(s.code_theme, CodeTheme::Claude);
-        let text = serde_json::to_string(&s).unwrap();
-        let back: Settings = serde_json::from_str(&text).unwrap();
-        assert_eq!(back.ui_theme, UiTheme::Claude);
-        assert_eq!(back.code_theme, CodeTheme::Claude);
-    }
-
-    #[test]
-    fn spacex_theme_is_selectable_and_round_trips() {
-        // 存的是 "spacex"；老的 kebab 拼法 "space-x" 也得读得回来。
+    fn retired_ui_theme_key_is_ignored_and_not_written_back() {
+        // 主题模式已取消：老配置里的 ui_theme（无论哪个名字）都被忽略，
+        // 其余设置照常读出，下一次保存不再写回这个键。
         for json in [
+            r#"{"ui_theme":"apple","code_theme":"apple","tab_size":2}"#,
+            r#"{"ui_theme":"claude","code_theme":"claude"}"#,
             r#"{"ui_theme":"spacex","code_theme":"spacex"}"#,
-            r#"{"ui_theme":"space-x","code_theme":"space-x"}"#,
+            r#"{"ui_theme":"deepseek","code_theme":"deepseek"}"#,
+            r#"{"ui_theme":"light","code_theme":"warm"}"#,
+            r#"{"ui_theme":"dark","code_theme":"dracula"}"#,
+            r#"{"ui_theme":"anything-else","mono_size":15.0}"#,
         ] {
-            let s: Settings = serde_json::from_str(json).expect(json);
-            assert_eq!(s.ui_theme, UiTheme::SpaceX);
-            assert_eq!(s.code_theme, CodeTheme::SpaceX);
+            let s: Settings = serde_json::from_str(json)
+                .unwrap_or_else(|e| panic!("老配置 {json} 应当照常加载：{e}"));
             let text = serde_json::to_string(&s).unwrap();
-            assert!(text.contains("\"spacex\""), "存盘用 spacex：{text}");
-            let back: Settings = serde_json::from_str(&text).unwrap();
-            assert_eq!(back.ui_theme, UiTheme::SpaceX);
-            assert_eq!(back.code_theme, CodeTheme::SpaceX);
+            assert!(!text.contains("ui_theme"), "取消后的键不该再写回：{text}");
         }
+        let s: Settings =
+            serde_json::from_str(r#"{"ui_theme":"apple","code_theme":"apple","tab_size":2}"#)
+                .unwrap();
+        assert_eq!(s.code_theme, CodeTheme::Apple);
+        assert_eq!(s.tab_size, 2);
+        let default = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(!default.contains("ui_theme"));
+        assert!(default.contains("\"code_theme\":\"warm\""));
     }
-
-    #[test]
-    fn deepseek_theme_is_selectable_and_round_trips() {
-        let s: Settings = serde_json::from_str(r#"{"ui_theme":"deepseek","code_theme":"deepseek"}"#)
-            .expect("deepseek 必须是合法取值");
-        assert_eq!(s.ui_theme, UiTheme::DeepSeek);
-        assert_eq!(s.code_theme, CodeTheme::DeepSeek);
-        let text = serde_json::to_string(&s).unwrap();
-        assert!(text.contains("\"deepseek\""), "存盘用 deepseek：{text}");
-        let back: Settings = serde_json::from_str(&text).unwrap();
-        assert_eq!(back.ui_theme, UiTheme::DeepSeek);
-        assert_eq!(back.code_theme, CodeTheme::DeepSeek);
-    }
-
-    #[test]
-    fn every_ui_theme_has_a_label_and_a_hint() {
-        for theme in UiTheme::all() {
-            assert!(!theme.label().is_empty());
-            assert!(!theme.hint().is_empty());
-        }
-        // 深色处理的主题：深色与 SpaceX；两者的标题栏都得走深色，不能错配。
-        assert!(UiTheme::Dark.is_dark());
-        assert!(UiTheme::SpaceX.is_dark());
-        assert!(!UiTheme::Light.is_dark());
-        assert!(!UiTheme::Claude.is_dark());
-        assert!(!UiTheme::Apple.is_dark());
-        assert!(!UiTheme::DeepSeek.is_dark());
-        // 强调色：Claude 是珊瑚，Apple 是 Action Blue，DeepSeek 是钴蓝，
-        // SpaceX 是白，其余是朱红。
-        assert_eq!(UiTheme::Claude.accent(), 0xCC785C);
-        assert_eq!(UiTheme::Apple.accent(), 0x0066CC);
-        assert_eq!(UiTheme::DeepSeek.accent(), 0x4176E6);
-        assert_eq!(UiTheme::SpaceX.accent(), 0xFFFFFF);
-        assert_eq!(UiTheme::Light.accent(), 0xD1441A);
-        assert_eq!(UiTheme::Dark.accent(), 0xD1441A);
-        // 白强调必须配黑字，否则选中块白底白字。
-        assert_eq!(UiTheme::SpaceX.accent_foreground(), 0x000000);
-        assert_eq!(UiTheme::Apple.accent_foreground(), 0xFFFFFF);
-    }
-
     #[test]
     fn sanitize_clamps_hostile_values() {
         let mut s = Settings {
@@ -899,7 +767,11 @@ mod tests {
         let cjk: Vec<&String> = faces
             .iter()
             .map(|face| &face.family)
-            .filter(|family| family.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)))
+            .filter(|family| {
+                family
+                    .chars()
+                    .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+            })
             .collect();
         println!("中文家族 {} 个：{:?}", cjk.len(), cjk);
         assert!(
@@ -912,9 +784,11 @@ mod tests {
     fn available_fonts_lists_every_installed_family_once() {
         let s = Settings::default();
         let fonts = s.available_fonts();
-        assert!(fonts.len() > 3, "应该读到整张系统字体表，实际只有 {fonts:?}");
-        let unique: std::collections::HashSet<_> =
-            fonts.iter().map(|f| f.to_lowercase()).collect();
+        assert!(
+            fonts.len() > 3,
+            "应该读到整张系统字体表，实际只有 {fonts:?}"
+        );
+        let unique: std::collections::HashSet<_> = fonts.iter().map(|f| f.to_lowercase()).collect();
         assert_eq!(unique.len(), fonts.len(), "候选里不能有重复家族");
         // 当前选择永远在列表里，否则下拉会显示空白。
         assert!(fonts.iter().any(|f| f == &s.mono_font));
@@ -927,7 +801,11 @@ mod tests {
         let cjk: Vec<String> = faces
             .iter()
             .map(|face| face.family.clone())
-            .filter(|family| family.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)))
+            .filter(|family| {
+                family
+                    .chars()
+                    .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+            })
             .collect();
         if cjk.is_empty() {
             return; // 非中文系统，没什么可查的
