@@ -63,6 +63,29 @@ const TAB_ROW_HEIGHT: f32 = 34.0;
 const TAB_SCROLLBAR_HEIGHT: f32 = 12.0;
 /// 单个标签的最大宽度，避免长文件名把一行占满；超出部分省略，悬停看完整路径。
 const TAB_MAX_WIDTH: f32 = 240.0;
+/// 自绘标题栏与 RustShell 使用同一套比例：64px 高、纯黑底、底部一根发丝线。
+const TITLE_BAR_HEIGHT: f32 = 64.0;
+/// 左侧标识跨满字标与副标题两行，高度等于两行行高之和。
+const TITLE_BAR_WORDMARK_HEIGHT: f32 = 27.0;
+const TITLE_BAR_SUBTITLE_HEIGHT: f32 = 11.0;
+const TITLE_BAR_LOGO_SIZE: f32 = TITLE_BAR_WORDMARK_HEIGHT + TITLE_BAR_SUBTITLE_HEIGHT;
+const TITLE_BAR_LOGO_GAP: f32 = 8.0;
+/// 品牌列固定宽度，菜单的起始位置和下拉层的锚点因此可以共用一组常量。
+const TITLE_BAR_BRAND_WIDTH: f32 = 152.0 + TITLE_BAR_LOGO_SIZE + TITLE_BAR_LOGO_GAP;
+const TITLE_BAR_MENU_LEFT: f32 = 223.0 + TITLE_BAR_LOGO_SIZE + TITLE_BAR_LOGO_GAP;
+/// 窄窗口只收起右侧运行状态与快捷键提示，品牌、菜单与三个窗口按钮始终可用。
+const TITLE_BAR_STATUS_MIN_WIDTH: f32 = 1040.0;
+const TITLE_BAR_SHORTCUT_MIN_WIDTH: f32 = 720.0;
+const TITLE_BAR_SEARCH_MIN_WIDTH: f32 = 620.0;
+
+/// 标题栏内嵌从仓库主稿导出的官方标识：原比例、原色，高度跟随两行行高。
+static TITLE_BAR_LOGO: std::sync::LazyLock<std::sync::Arc<gpui_kit::Image>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(gpui_kit::Image::from_bytes(
+            gpui_kit::ImageFormat::Png,
+            include_bytes!("../brand/png/rustopen-38.png").to_vec(),
+        ))
+    });
 
 #[derive(Clone, Copy, PartialEq)]
 enum DocKind {
@@ -3891,78 +3914,426 @@ impl RustOpenApp {
         }
     }
 
-    /// Notepad 式菜单栏：一级菜单 + 下拉项，右侧只留两个图标快捷键。
-    fn menu_bar(&mut self, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
-        let open = self.menu;
-        let mut bar = div()
-            .flex()
-            .items_center()
-            .h(px(32.0))
-            .px_2()
-            .gap_1()
-            .bg(theme.colors.title_bar)
-            .border_b_1()
-            .border_color(theme.colors.border);
+    /// 标题栏空白处：单击拖动窗口，双击在最大化与还原之间切换。
+    fn drag_title_bar(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        self.focus.focus(window, cx);
+        self.menu = None;
+        if event.click_count >= 2 {
+            toggle_window_maximize(window);
+        } else {
+            let _ = begin_window_drag(window);
+        }
+        cx.notify();
+    }
 
+    /// 自绘关闭键沿用原生关闭流程：后台驻留、未保存确认和真正退出都由它决定。
+    fn close_from_title_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        if self.request_close(window, cx) {
+            window.remove_window();
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// SpaceX 式整高标题栏：品牌 / 工作区菜单 / 运行读显，右侧胶囊与圆窗控。
+    fn title_bar(
+        &mut self,
+        entity: &Entity<Self>,
+        available_width: f32,
+        window: &mut Window,
+    ) -> AnyElement {
+        let white = rgb(look::ON_PRIMARY);
+        let cool_white = rgb(look::ON_PRIMARY_MUTE);
+        let hairline = rgb(look::HAIRLINE_ON_DARK);
+        let open = self.menu;
+
+        let brand = div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .justify_center()
+            .flex_none()
+            .w(px(TITLE_BAR_BRAND_WIDTH))
+            .child(
+                img(TITLE_BAR_LOGO.clone())
+                    .flex_none()
+                    .w(px(TITLE_BAR_LOGO_SIZE))
+                    .h(px(TITLE_BAR_LOGO_SIZE))
+                    .object_fit(ObjectFit::Contain),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .ml(px(TITLE_BAR_LOGO_GAP))
+                    .child(
+                        div()
+                            .font_family(look::FONT_DISPLAY)
+                            .text_size(px(TITLE_BAR_WORDMARK_HEIGHT))
+                            .line_height(px(TITLE_BAR_WORDMARK_HEIGHT))
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .text_color(white)
+                            .whitespace_nowrap()
+                            .child("RUSTOPEN"),
+                    )
+                    .child(
+                        div()
+                            .font_family(look::FONT_DISPLAY)
+                            .text_size(px(9.0))
+                            .line_height(px(TITLE_BAR_SUBTITLE_HEIGHT))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cool_white)
+                            .whitespace_nowrap()
+                            .child("FILE WORKSPACE  /  DESKTOP"),
+                    ),
+            );
+
+        let divider = div().flex_none().w(px(1.0)).h(px(28.0)).bg(hairline);
+
+        let mut menus = div().flex().flex_row().items_center().flex_none().gap(px(2.0));
         for (menu, label) in [
             (Menu::File, "文件"),
             (Menu::Edit, "编辑"),
             (Menu::View, "视图"),
         ] {
             let is_open = open == Some(menu);
-            bar = bar.child(
+            let menu_entity = entity.clone();
+            menus = menus.child(
                 div()
                     .id(label)
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .text_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(24.0))
+                    .px(px(7.0))
+                    .rounded_full()
                     .cursor_pointer()
-                    .when(is_open, |el| {
-                        el.bg(theme.colors.secondary)
-                            .text_color(theme.colors.accent)
-                    })
+                    .font_family(look::FONT_DISPLAY)
+                    .text_size(px(14.0))
+                    .line_height(px(18.0))
+                    .font_weight(FontWeight::BOLD)
+                    .when(is_open, |el| el.bg(rgb(look::CANVAS_COOL)).text_color(rgb(look::INK)))
                     .when(!is_open, |el| {
-                        el.hover(|style| style.bg(theme.colors.list_hover))
+                        el.text_color(white)
+                            .hover(|style| style.bg(rgb(0x151515)).text_color(white))
                     })
-                    .on_click({
-                        let entity = entity.clone();
-                        move |_, _, cx| {
-                            entity.update(cx, |app, cx| {
-                                app.menu = if app.menu == Some(menu) {
-                                    None
-                                } else {
-                                    Some(menu)
-                                };
-                                cx.notify();
-                            });
-                        }
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        menu_entity.update(cx, |app, cx| {
+                            app.menu = if app.menu == Some(menu) {
+                                None
+                            } else {
+                                Some(menu)
+                            };
+                            cx.notify();
+                        });
                     })
                     .child(label),
             );
         }
+        let menu_block = div()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(2.0))
+            .flex_none()
+            .child(
+                div()
+                    .pl(px(7.0))
+                    .font_family(look::FONT_DISPLAY)
+                    .text_size(px(9.0))
+                    .line_height(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cool_white)
+                    .whitespace_nowrap()
+                    .child("WORKSPACE"),
+            )
+            .child(menus);
 
-        bar.child(div().flex_1())
-            .child(Self::icon_button(
-                &theme,
-                entity,
-                "quick-find",
-                IconName::Search,
-                |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                    app.open_find(false, window, cx)
-                },
-            ))
-            .child(Self::icon_button(
-                &theme,
-                entity,
-                "quick-settings",
-                IconName::Settings,
-                |app: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+        let show_status = available_width >= TITLE_BAR_STATUS_MIN_WIDTH;
+        let show_shortcut = available_width >= TITLE_BAR_SHORTCUT_MIN_WIDTH;
+        let show_search = available_width >= TITLE_BAR_SEARCH_MIN_WIDTH;
+        let status = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_none()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(5.0))
+                    .h(px(5.0))
+                    .rounded(px(999.0))
+                    .bg(white),
+            )
+            .child(
+                div()
+                    .font_family(look::FONT_DISPLAY)
+                    .text_size(px(11.0))
+                    .line_height(px(16.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(cool_white)
+                    .whitespace_nowrap()
+                    .child("GPUI / UTF-8 / LF"),
+            );
+
+        let drag_entity = entity.clone();
+        let drag_surface = div()
+            .id("titlebar-drag")
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .pl(px(30.0))
+            .pr(px(18.0))
+            .gap(px(20.0))
+            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                drag_entity.update(cx, |app, cx| app.drag_title_bar(event, window, cx));
+            })
+            .child(brand)
+            .child(divider)
+            .child(menu_block)
+            .child(div().flex_1().h_full())
+            .when(show_status, |el| el.child(status));
+
+        // 查找是 RustOpen 原有的标题栏入口，收成一枚与窗口键同族的描边圆钮。
+        let search_entity = entity.clone();
+        let search_button = div()
+            .id("quick-find")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(px(34.0))
+            .h(px(34.0))
+            .rounded(px(999.0))
+            .border_1()
+            .border_color(hairline)
+            .bg(rgb(look::CANVAS_NIGHT))
+            .hover(|style| style.bg(rgb(0x151515)).border_color(cool_white))
+            .active(|style| style.bg(rgb(0x2A2A30)).border_color(rgb(look::ON_PRIMARY)))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                search_entity.update(cx, |app, cx| {
+                    app.menu = None;
+                    app.open_find(false, window, cx);
+                });
+            })
+            .child(
+                Icon::new(IconName::Search)
+                    .with_size(Size::Small)
+                    .text_color(rgb(look::ON_PRIMARY)),
+            );
+
+        let settings_entity = entity.clone();
+        let settings_button = div()
+            .id("quick-settings")
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .h(px(36.0))
+            .w(px(if show_shortcut { 164.0 } else { 108.0 }))
+            .ml(px(10.0))
+            .mr(px(20.0))
+            .rounded(px(999.0))
+            .border_1()
+            .border_color(rgb(look::ON_PRIMARY))
+            .bg(rgb(look::CANVAS_NIGHT))
+            .cursor_pointer()
+            .font_family(look::FONT_DISPLAY)
+            .text_size(px(13.0))
+            .line_height(px(16.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(look::ON_PRIMARY))
+            .hover(|style| {
+                style
+                    .bg(rgb(look::CANVAS_COOL))
+                    .border_color(rgb(look::CANVAS_COOL))
+                    .text_color(rgb(look::INK))
+            })
+            .active(|style| {
+                style
+                    .bg(rgb(0xE6E6F0))
+                    .border_color(rgb(0xE6E6F0))
+                    .text_color(rgb(look::INK))
+            })
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                settings_entity.update(cx, |app, cx| {
+                    app.menu = None;
                     app.show_settings = !app.show_settings;
                     cx.notify();
-                },
-            ))
+                });
+            })
+            .child("SETTINGS")
+            .when(show_shortcut, |el| {
+                el.child(
+                    div()
+                        .text_size(px(10.5))
+                        .line_height(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("CTRL+,"),
+                )
+            });
+
+        let minimize_entity = entity.clone();
+        let minimize = div()
+            .id("window-minimize")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(px(34.0))
+            .h(px(34.0))
+            .rounded(px(999.0))
+            .border_1()
+            .border_color(hairline)
+            .bg(rgb(look::CANVAS_NIGHT))
+            .hover(|style| style.bg(rgb(0x151515)).border_color(cool_white))
+            .active(|style| style.bg(rgb(0x2A2A30)).border_color(white))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                window.minimize_window();
+                minimize_entity.update(cx, |app, cx| {
+                    app.menu = None;
+                    cx.notify();
+                });
+            })
+            .child(div().w(px(11.0)).h(px(1.0)).bg(white));
+
+        let maximize_glyph = if window.is_maximized() {
+            div()
+                .relative()
+                .w(px(12.0))
+                .h(px(11.0))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .right(px(0.0))
+                        .w(px(9.0))
+                        .h(px(8.0))
+                        .border_1()
+                        .border_color(white),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(0.0))
+                        .left(px(0.0))
+                        .w(px(9.0))
+                        .h(px(8.0))
+                        .border_1()
+                        .border_color(white)
+                        .bg(rgb(look::CANVAS_NIGHT)),
+                )
+        } else {
+            div()
+                .w(px(10.0))
+                .h(px(9.0))
+                .border_1()
+                .border_color(white)
+        };
+        let maximize_entity = entity.clone();
+        let maximize = div()
+            .id("window-maximize")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(px(34.0))
+            .h(px(34.0))
+            .rounded(px(999.0))
+            .border_1()
+            .border_color(hairline)
+            .bg(rgb(look::CANVAS_NIGHT))
+            .hover(|style| style.bg(rgb(0x151515)).border_color(cool_white))
+            .active(|style| style.bg(rgb(0x2A2A30)).border_color(white))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                maximize_entity.update(cx, |app, cx| {
+                    app.menu = None;
+                    toggle_window_maximize(window);
+                    cx.notify();
+                });
+            })
+            .child(maximize_glyph);
+
+        let close_entity = entity.clone();
+        let close = div()
+            .id("window-close")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(px(34.0))
+            .h(px(34.0))
+            .rounded(px(999.0))
+            .border_1()
+            .border_color(hairline)
+            .bg(rgb(look::CANVAS_NIGHT))
+            .hover(|style| style.bg(rgb(0x151515)).border_color(cool_white))
+            .active(|style| style.bg(rgb(0x2A2A30)).border_color(white))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                close_entity.update(cx, |app, cx| app.close_from_title_bar(window, cx));
+            })
+            .child(
+                div()
+                    .font_family(look::FONT_DISPLAY)
+                    .text_size(px(21.0))
+                    .line_height(px(22.0))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(white)
+                    .child("×"),
+            );
+
+        let window_controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_none()
+            .gap(px(8.0))
+            .pr(px(24.0))
+            .child(minimize)
+            .child(maximize)
+            .child(close);
+
+        div()
+            .id("rustopen-titlebar")
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_none()
+            .w_full()
+            .h(px(TITLE_BAR_HEIGHT))
+            .bg(rgb(look::CANVAS_NIGHT))
+            .border_b_1()
+            .border_color(hairline)
+            .child(drag_surface)
+            .when(show_search, |el| el.child(search_button))
+            .child(settings_button)
+            .child(window_controls)
             .into_any_element()
     }
 
@@ -4307,8 +4678,8 @@ impl RustOpenApp {
 
         div()
             .absolute()
-            .top(px(31.0))
-            .left(px(left))
+            .top(px(TITLE_BAR_HEIGHT - 1.0))
+            .left(px(TITLE_BAR_MENU_LEFT + left - 8.0))
             .w(px(248.0))
             .p_1()
             .rounded_md()
@@ -4455,41 +4826,6 @@ impl RustOpenApp {
             .take(MENU_LIMIT)
             .cloned()
             .collect()
-    }
-
-    fn icon_button<H>(
-        theme: &Theme,
-        entity: &Entity<Self>,
-        id: &'static str,
-        icon: IconName,
-        handler: H,
-    ) -> AnyElement
-    where
-        H: Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    {
-        let entity = entity.clone();
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(26.0))
-            .h(px(24.0))
-            .rounded_md()
-            .cursor_pointer()
-            .hover(|style| style.bg(theme.colors.list_hover))
-            .on_click(move |_, window, cx| {
-                entity.update(cx, |app, cx| {
-                    handler(app, window, cx);
-                    cx.notify();
-                });
-            })
-            .child(
-                Icon::new(icon)
-                    .with_size(Size::Small)
-                    .text_color(theme.colors.foreground.opacity(0.62)),
-            )
-            .into_any_element()
     }
 
     fn tabs(
@@ -7507,8 +7843,11 @@ impl Render for RustOpenApp {
             vw -= 220.0;
         }
         self.viewport_w = vw.max(160.0);
-        self.viewport_h =
-            (f32::from(viewport.height) - 32.0 - self.tab_bar_height() - 26.0).max(160.0);
+        self.viewport_h = (f32::from(viewport.height)
+            - TITLE_BAR_HEIGHT
+            - self.tab_bar_height()
+            - 26.0)
+            .max(160.0);
 
         let body: AnyElement = if compare_active {
             self.compare_workspace(&entity, cx)
@@ -7618,7 +7957,7 @@ impl Render for RustOpenApp {
                     });
                 }
             })
-            .child(self.menu_bar(&entity, cx))
+            .child(self.title_bar(&entity, window_width, window))
             .child(self.tabs(&entity, window_width, cx))
             .child(
                 div()
@@ -7743,6 +8082,78 @@ fn open_with_system(path: &Path) -> bool {
 #[cfg(not(windows))]
 fn open_with_system(_path: &Path) -> bool {
     false
+}
+
+/// 最大化 / 还原。GPUI 的 `zoom_window` 只负责最大化，已最大化的窗口要由
+/// Windows 的 `SW_RESTORE` 还原；异步投递让本次 GPUI 鼠标派发先结束。
+#[cfg(target_os = "windows")]
+fn toggle_window_maximize(window: &mut Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    const SW_MAXIMIZE: i32 = 3;
+    const SW_RESTORE: i32 = 9;
+    unsafe extern "system" {
+        fn ShowWindowAsync(hwnd: *mut core::ffi::c_void, command: i32) -> i32;
+    }
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let command = if window.is_maximized() {
+        SW_RESTORE
+    } else {
+        SW_MAXIMIZE
+    };
+    // SAFETY: hwnd 来自当前存活的 GPUI 窗口；ShowWindowAsync 只投递状态切换。
+    unsafe {
+        let _ = ShowWindowAsync(win32.hwnd.get() as *mut core::ffi::c_void, command);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn toggle_window_maximize(window: &mut Window) {
+    if !window.is_maximized() {
+        window.zoom_window();
+    }
+}
+
+/// 从自绘标题栏空白处发起原生拖动。GPUI 的 Windows 平台层没有接管
+/// `start_window_move`，这里释放鼠标捕获后把 `SC_MOVE | HTCAPTION` 交给系统；
+/// 最大化状态下系统也会按标题栏手势自动还原并继续拖动。
+#[cfg(target_os = "windows")]
+fn begin_window_drag(window: &mut Window) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    const SC_MOVE: usize = 0xF010;
+    const HTCAPTION: usize = 0x0002;
+    unsafe extern "system" {
+        fn ReleaseCapture() -> i32;
+        fn PostMessageW(
+            hwnd: *mut core::ffi::c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> i32;
+    }
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return false;
+    };
+    let hwnd = win32.hwnd.get() as *mut core::ffi::c_void;
+    // SAFETY: hwnd 属于当前窗口；先释放上游鼠标处理器的捕获，再异步进入系统移动循环。
+    unsafe {
+        ReleaseCapture();
+        PostMessageW(hwnd, WM_SYSCOMMAND, SC_MOVE | HTCAPTION, 0) != 0
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn begin_window_drag(window: &mut Window) -> bool {
+    window.start_window_move();
+    true
 }
 
 /// 取窗口的原生 HWND。拿不到时返回 None，调用方按「没有 owner」处理。

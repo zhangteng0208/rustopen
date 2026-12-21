@@ -284,6 +284,13 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
+        // 标题栏与界面显式请求 Inter；可变字体必须在本进程注册后才会生效。
+        // 与 RustShell 一样内嵌字体字节，避免依赖系统恰好安装同名字体。
+        cx.text_system()
+            .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+                "../assets/fonts/Inter-opsz-wght.ttf"
+            ))])
+            .expect("register the bundled Inter interface font");
         gpui_kit::init(cx);
 
         let options = WindowOptions {
@@ -293,6 +300,9 @@ fn main() {
             })),
             titlebar: Some(TitlebarOptions {
                 title: Some("RustOpen".into()),
+                // 自绘标题栏：GPUI 的 Windows 后端会去掉原生标题栏，
+                // 保留系统缩放边框、任务栏标题和窗口动画。
+                appears_transparent: true,
                 ..Default::default()
             }),
             ..Default::default()

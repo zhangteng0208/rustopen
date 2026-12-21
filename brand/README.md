@@ -14,7 +14,7 @@
 | --- | --- |
 | `rustopen-logo.png` | 唯一主稿；换色、导出均以此为准 |
 | `rustopen.ico` | Windows 可执行文件图标，6 帧：16 / 32 / 48 / 64 / 128 / 256 |
-| `png/rustopen-{16,32,48,64,128,256,512,1024}.png` | 由主稿用 Lanczos 直接缩放得到的透明通道 PNG |
+| `png/rustopen-{16,32,38,48,64,128,256,512,1024}.png` | 由主稿用 Lanczos 直接缩放得到的透明通道 PNG；38px 专供标题栏，高度等于 27px 主字标行高与 11px 副标题行高之和 |
 | `rustopen-brand.png` | 品牌展示板，由 `compose_sheet.py` 生成 |
 | `make_logo.py` | 从主稿导出全部 PNG 与 ICO；需 Pillow |
 | `compose_sheet.py` | 生成品牌展示板；需 Pillow |

@@ -18,7 +18,8 @@ MASTER = HERE / "rustopen-logo.png"
 PNG_DIR = HERE / "png"
 ICO = HERE / "rustopen.ico"
 
-PNG_SIZES = (16, 32, 48, 64, 128, 256, 512, 1024)
+# 38 是标题栏两行行高之和：主字标 27px + 副标题 11px。
+PNG_SIZES = (16, 32, 38, 48, 64, 128, 256, 512, 1024)
 ICO_SIZES = (16, 32, 48, 64, 128, 256)
 
 
