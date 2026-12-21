@@ -73,9 +73,7 @@ const TITLE_BAR_LOGO_GAP: f32 = 8.0;
 /// 品牌列固定宽度，菜单的起始位置和下拉层的锚点因此可以共用一组常量。
 const TITLE_BAR_BRAND_WIDTH: f32 = 152.0 + TITLE_BAR_LOGO_SIZE + TITLE_BAR_LOGO_GAP;
 const TITLE_BAR_MENU_LEFT: f32 = 223.0 + TITLE_BAR_LOGO_SIZE + TITLE_BAR_LOGO_GAP;
-/// 窄窗口只收起右侧运行状态与快捷键提示，品牌、菜单与三个窗口按钮始终可用。
-const TITLE_BAR_STATUS_MIN_WIDTH: f32 = 1040.0;
-const TITLE_BAR_SHORTCUT_MIN_WIDTH: f32 = 720.0;
+/// 窄窗口只收起右侧查找按钮，品牌、菜单、设置与三个窗口按钮始终可用。
 const TITLE_BAR_SEARCH_MIN_WIDTH: f32 = 620.0;
 
 /// 标题栏内嵌从仓库主稿导出的官方标识：原比例、原色，高度跟随两行行高。
@@ -4060,33 +4058,7 @@ impl RustOpenApp {
             )
             .child(menus);
 
-        let show_status = available_width >= TITLE_BAR_STATUS_MIN_WIDTH;
-        let show_shortcut = available_width >= TITLE_BAR_SHORTCUT_MIN_WIDTH;
         let show_search = available_width >= TITLE_BAR_SEARCH_MIN_WIDTH;
-        let status = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_none()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(5.0))
-                    .h(px(5.0))
-                    .rounded(px(999.0))
-                    .bg(white),
-            )
-            .child(
-                div()
-                    .font_family(look::FONT_DISPLAY)
-                    .text_size(px(11.0))
-                    .line_height(px(16.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(cool_white)
-                    .whitespace_nowrap()
-                    .child("GPUI / UTF-8 / LF"),
-            );
 
         let drag_entity = entity.clone();
         let drag_surface = div()
@@ -4106,8 +4078,7 @@ impl RustOpenApp {
             .child(brand)
             .child(divider)
             .child(menu_block)
-            .child(div().flex_1().h_full())
-            .when(show_status, |el| el.child(status));
+            .child(div().flex_1().h_full());
 
         // 查找是 RustOpen 原有的标题栏入口，收成一枚与窗口键同族的描边圆钮。
         let search_entity = entity.clone();
@@ -4147,9 +4118,8 @@ impl RustOpenApp {
             .flex_none()
             .items_center()
             .justify_center()
-            .gap(px(10.0))
             .h(px(36.0))
-            .w(px(if show_shortcut { 164.0 } else { 108.0 }))
+            .w(px(108.0))
             .ml(px(10.0))
             .mr(px(20.0))
             .rounded(px(999.0))
@@ -4182,16 +4152,7 @@ impl RustOpenApp {
                     cx.notify();
                 });
             })
-            .child("SETTINGS")
-            .when(show_shortcut, |el| {
-                el.child(
-                    div()
-                        .text_size(px(10.5))
-                        .line_height(px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("CTRL+,"),
-                )
-            });
+            .child("SETTINGS");
 
         let minimize_entity = entity.clone();
         let minimize = div()

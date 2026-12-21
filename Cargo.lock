@@ -5454,7 +5454,7 @@ dependencies = [
 
 [[package]]
 name = "rustopen"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "embed-resource",
  "gpui-kit",
