@@ -4111,6 +4111,7 @@ impl RustOpenApp {
             );
 
         let settings_entity = entity.clone();
+        let settings_open = self.show_settings;
         let settings_button = div()
             .id("quick-settings")
             .flex()
@@ -4118,31 +4119,26 @@ impl RustOpenApp {
             .flex_none()
             .items_center()
             .justify_center()
-            .h(px(36.0))
-            .w(px(108.0))
-            .ml(px(10.0))
-            .mr(px(20.0))
+            .h(px(34.0))
+            .px(px(15.0))
+            .ml(px(8.0))
+            .mr(px(8.0))
             .rounded(px(999.0))
             .border_1()
-            .border_color(rgb(look::ON_PRIMARY))
+            .border_color(hairline)
             .bg(rgb(look::CANVAS_NIGHT))
             .cursor_pointer()
             .font_family(look::FONT_DISPLAY)
-            .text_size(px(13.0))
-            .line_height(px(16.0))
+            .text_size(px(12.0))
+            .line_height(px(14.0))
             .font_weight(FontWeight::BOLD)
-            .text_color(rgb(look::ON_PRIMARY))
-            .hover(|style| {
-                style
-                    .bg(rgb(look::CANVAS_COOL))
-                    .border_color(rgb(look::CANVAS_COOL))
-                    .text_color(rgb(look::INK))
+            .text_color(white)
+            .when(!settings_open, |el| {
+                el.hover(|style| style.bg(rgb(0x151515)).border_color(cool_white))
+                    .active(|style| style.bg(rgb(0x2A2A30)).border_color(white))
             })
-            .active(|style| {
-                style
-                    .bg(rgb(0xE6E6F0))
-                    .border_color(rgb(0xE6E6F0))
-                    .text_color(rgb(look::INK))
+            .when(settings_open, |el| {
+                el.bg(rgb(0x2A2A30)).border_color(white)
             })
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 cx.stop_propagation();
