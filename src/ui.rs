@@ -4115,12 +4115,11 @@ impl RustOpenApp {
         let settings_button = div()
             .id("quick-settings")
             .flex()
-            .flex_row()
             .flex_none()
             .items_center()
             .justify_center()
+            .w(px(34.0))
             .h(px(34.0))
-            .px(px(15.0))
             .ml(px(8.0))
             .mr(px(8.0))
             .rounded(px(999.0))
@@ -4128,11 +4127,6 @@ impl RustOpenApp {
             .border_color(hairline)
             .bg(rgb(look::CANVAS_NIGHT))
             .cursor_pointer()
-            .font_family(look::FONT_DISPLAY)
-            .text_size(px(12.0))
-            .line_height(px(14.0))
-            .font_weight(FontWeight::BOLD)
-            .text_color(white)
             .when(!settings_open, |el| {
                 el.hover(|style| style.bg(rgb(0x151515)).border_color(cool_white))
                     .active(|style| style.bg(rgb(0x2A2A30)).border_color(white))
@@ -4148,7 +4142,11 @@ impl RustOpenApp {
                     cx.notify();
                 });
             })
-            .child("SETTINGS");
+            .child(
+                Icon::new(IconName::Settings)
+                    .with_size(Size::Small)
+                    .text_color(white),
+            );
 
         let minimize_entity = entity.clone();
         let minimize = div()
