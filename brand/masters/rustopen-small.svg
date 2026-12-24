@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">RustOpen — optical small scope brace caret</title>
+  <desc id="desc">Optical small RustOpen icon for 16, 20 and 24 pixel targets: heavier silver braces, broader orange caret and a larger Rust Signal dot.</desc>
+  <!-- Instrument panel: shared shell, gradient, edge light -->
+  <defs>
+    <linearGradient id="panel" x1="0" y1="64" x2="0" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#24262C"/>
+      <stop offset="0.48" stop-color="#1C1E23"/>
+      <stop offset="1" stop-color="#16171B"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="64" x2="0" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.035"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.02"/>
+    </linearGradient>
+    <clipPath id="tile-clip">
+      <rect x="64" y="64" width="896" height="896" rx="224"/>
+    </clipPath>
+  </defs>
+  <g id="panel">
+    <rect x="64" y="64" width="896" height="896" rx="224" fill="url(#panel)"/>
+    <g clip-path="url(#tile-clip)">
+      <rect x="64" y="64" width="896" height="896" rx="224" fill="none" stroke="url(#edge)" stroke-width="8"/>
+    </g>
+  </g>
+  <g id="mark-optical-small" fill="none">
+    <!-- Optical small: heavier silver braces, wider counters and a broader orange caret. -->
+    <g id="braces" stroke="#D8D9DD" stroke-width="104" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 338 300 C 292 300 246 332 246 394 L 246 446 C 246 476 224 496 186 512 C 224 528 246 548 246 578 L 246 630 C 246 692 292 724 338 724"/>
+      <path d="M 686 300 C 732 300 778 332 778 394 L 778 446 C 778 476 800 496 838 512 C 800 528 778 548 778 578 L 778 630 C 778 692 732 724 686 724"/>
+    </g>
+    <rect id="caret" x="456" y="320" width="112" height="384" rx="48" fill="#FE7715"/>
+  </g>
+  <!-- The family signal: same position and colour in every icon; radius is optically adjusted at 16-24px -->
+  <circle id="signal" cx="816" cy="208" r="56" fill="#FE7715"/>
+</svg>

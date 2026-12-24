@@ -1,7 +1,8 @@
 """生成 GitHub Social Preview 卡片（1280x640）。
 
-素材：brand/png/rustopen-512.png（图标方块），强调色与品牌换色稿一致：
-ink #1E1F22 / text #D4D6DA / paper #F2F0EC / signal orange #F77528
+素材：brand/png/rustopen-512.png（Rust Signal v1.0 透明圆角图标），
+配色与图标系列一致：graphite #1C1E23 / cool silver #D8D9DD /
+signal orange #FE7715。版本号读取自 Cargo.toml。
 """
 from pathlib import Path
 import re
@@ -9,11 +10,11 @@ import re
 from PIL import Image, ImageDraw, ImageFont
 
 W, H = 1280, 640
-INK = (30, 31, 34)
-TEXT = (212, 214, 218)
-PAPER = (242, 240, 236)
-CARET = (247, 117, 40)
-DIM = (150, 155, 162)
+INK = (28, 30, 35)
+TEXT = (216, 217, 221)
+PAPER = (240, 241, 245)
+CARET = (254, 119, 21)
+DIM = (148, 153, 164)
 RIGHT = 1216          # 内容右边界
 X = 392               # 文字起点
 
@@ -23,7 +24,7 @@ d = ImageDraw.Draw(img)
 # 右上角极淡的点阵，避免纯色太空
 for gx in range(880, W, 24):
     for gy in range(40, 260, 24):
-        d.ellipse([gx, gy, gx + 2, gy + 2], fill=(42, 43, 47))
+        d.ellipse([gx, gy, gx + 2, gy + 2], fill=(43, 46, 53))
 
 icon = Image.open("brand/png/rustopen-512.png").convert("RGBA").resize((232, 232), Image.LANCZOS)
 img.paste(icon, (96, 196), icon)
@@ -49,7 +50,7 @@ for text in chips:
     cw = tw + 30
     if cx + cw > RIGHT:            # 放不下就换行
         cx, cy = X + 4, cy + 56
-    d.rounded_rectangle([cx, cy, cx + cw, cy + 46], radius=10, outline=(64, 66, 71), width=2)
+    d.rounded_rectangle([cx, cy, cx + cw, cy + 46], radius=10, outline=(68, 72, 82), width=2)
     d.text((cx + 16, cy + 11), text, font=f_chip, fill=TEXT)
     cx += cw + 10
 

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Compose the RustOpen brand sheet from the canonical raster icon exports."""
+"""Compose the RustOpen brand sheet from the Rust Signal v1.0 exports."""
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -8,12 +8,12 @@ HERE = Path(__file__).resolve().parent
 PNG = HERE / "png"
 
 W, H = 1600, 980
-BG = (16, 17, 20)
-PANEL = (27, 29, 33)
+BG = (15, 16, 19)
+PANEL = (33, 35, 41)
 INK = (216, 217, 221)
-DIM = (132, 137, 146)
-RULE = (48, 51, 57)
-ORANGE = (247, 117, 40)
+DIM = (140, 145, 155)
+RULE = (48, 52, 60)
+ORANGE = (254, 119, 21)
 
 MONO = "C:/Windows/Fonts/consola.ttf"
 MONOB = "C:/Windows/Fonts/consolab.ttf"
@@ -45,7 +45,7 @@ body = font(MONO, 22)
 small = font(MONO, 16)
 
 spaced(draw, (84, 54), "RustOpen", head, INK, 6)
-draw.text((84, 98), "identity mark  /  raster master", font=subhead, fill=DIM)
+draw.text((84, 98), "identity mark  /  rust signal v1.0", font=subhead, fill=DIM)
 
 hero = load(1024).resize((400, 400), Image.Resampling.LANCZOS)
 sheet.paste(hero, (84, 154), hero)
@@ -53,18 +53,19 @@ sheet.paste(hero, (84, 154), hero)
 mx = 540
 spaced(draw, (mx, 158), "MARK", label, ORANGE, 3)
 for y, copy in zip((190, 220, 250), (
-    "silver curly braces + orange caret = code in focus",
-    "one detached dot = the next idea, still being written",
-    "charcoal tile, generously rounded, black corners",
+    "silver curly braces + orange insert caret = reading focus",
+    "one detached orange dot = the live signal",
+    "graphite instrument panel / transparent rounded corners",
 )):
     draw.text((mx, y), copy, font=subhead, fill=INK)
 
 spaced(draw, (mx, 306), "PALETTE", label, ORANGE, 3)
 swatches = (
-    ("#191A1E", (25, 26, 30), "charcoal"),
-    ("#D8D9DD", (216, 217, 221), "silver"),
-    ("#F77528", ORANGE, "signal orange"),
-    ("#000000", (0, 0, 0), "black"),
+    ("#FE7715", ORANGE, "signal orange"),
+    ("#D8D9DD", INK, "cool silver"),
+    ("#24262C", (36, 38, 44), "graphite top"),
+    ("#1C1E23", (28, 30, 35), "graphite mid"),
+    ("#16171B", (22, 23, 27), "graphite bottom"),
 )
 for index, (hex_value, rgb, name) in enumerate(swatches):
     x = mx + index * 156
@@ -74,21 +75,21 @@ for index, (hex_value, rgb, name) in enumerate(swatches):
 
 spaced(draw, (mx, 498), "SCALE", label, ORANGE, 3)
 x = mx
-for size in (128, 64, 32, 16):
+for size in (128, 64, 48, 32, 24, 16):
     icon = load(size)
-    sheet.paste(icon, (x, 542 + (96 - size) // 2), icon)
+    sheet.paste(icon, (x, 542 + (128 - size) // 2), icon)
     draw.text((x, 650), str(size), font=label, fill=INK)
-    x += size + 44
-draw.text((mx, 684), "one master / Lanczos downsample / opaque tile", font=label, fill=DIM)
+    x += size + 26
+draw.text((mx, 684), "13 RGBA exports / standard 32-1024 / optical small at 16-24", font=label, fill=DIM)
 
-# The same supplied tile on two backgrounds: its corners are part of the art.
+# The same RGBA panel on both surfaces: its corners reveal the background.
 left = [84, 736, 766, 892]
 right = [806, 736, 1516, 892]
 draw.rounded_rectangle(left, 18, fill=(242, 240, 236))
 draw.rounded_rectangle(right, 18, fill=PANEL)
 for box, title, line, title_color, copy_color in (
-    (left, "ON LIGHT", "the opaque black corners stay intact", (30, 31, 34), (105, 102, 97)),
-    (right, "ON DARK", "charcoal tile / warm signal at the centre", INK, DIM),
+    (left, "ON LIGHT", "transparent corners / graphite panel", (30, 31, 34), (105, 102, 97)),
+    (right, "ON DARK", "graphite panel / orange caret and live signal", INK, DIM),
 ):
     tile = load(256).resize((120, 120), Image.Resampling.LANCZOS)
     sheet.paste(tile, (box[0] + 36, 754), tile)
@@ -96,7 +97,7 @@ for box, title, line, title_color, copy_color in (
     draw.text((box[0] + 192, 816), line, font=small, fill=copy_color)
 
 draw.line([84, 934, 1516, 934], fill=RULE, width=1)
-draw.text((84, 946), "RustOpen  /  braces + caret + dot  /  icon master 1024  /  orange #F77528", font=label, fill=DIM)
+draw.text((84, 946), "RustOpen  /  Rust Signal v1.0  /  braces + insert caret + live dot  /  #FE7715", font=label, fill=DIM)
 
 output = HERE / "rustopen-brand.png"
 sheet.save(output, optimize=True)
