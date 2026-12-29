@@ -1772,6 +1772,7 @@ impl RustOpenApp {
             let _ = self.reading.save();
             self.session.push_recent(path);
             self.sync_session();
+            window.focus(&self.focus, cx);
             self.notify_message(format!("图片预览：{}", path.display()), cx);
             return;
         }
@@ -3376,6 +3377,8 @@ impl RustOpenApp {
             });
             let handle = editor.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
+        } else if self.docs[index].kind == DocKind::Image {
+            window.focus(&self.focus, cx);
         }
         self.sync_readonly_mode(cx);
         if self.find.open {
@@ -3781,6 +3784,19 @@ impl RustOpenApp {
         if event.keystroke.modifiers.alt && !control && key == "left" {
             self.back_to_previous_tab(window, cx);
             return;
+        }
+        if !control && !shift && !alt && matches!(key, "left" | "right") && !self.show_settings {
+            let active_image = self
+                .docs
+                .get(self.active)
+                .filter(|doc| doc.kind == DocKind::Image)
+                .and_then(|doc| doc.path.as_deref());
+            if let Some(path) = active_image {
+                if let Some(target) = adjacent_image(path, key == "right") {
+                    self.open_path(&target, window, cx);
+                }
+                return;
+            }
         }
         match (control, shift, key) {
             (true, true, "p" | "P") => self.open_palette(window, cx),
@@ -8015,6 +8031,39 @@ impl Render for RustOpenApp {
 
 // -------------------------------------------------------------------- 小组件
 
+/// 同级目录中的上一张 / 下一张图片，按文件名不区分大小写排序，到两端即停。
+fn adjacent_image(path: &Path, forward: bool) -> Option<PathBuf> {
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut images: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|entry| entry.is_file() && RustOpenApp::is_image(entry))
+        .collect();
+    images.sort_by_cached_key(|entry| {
+        let name = entry.file_name().unwrap_or_default().to_os_string();
+        (name.to_string_lossy().to_lowercase(), name)
+    });
+    let index = images
+        .iter()
+        .position(|entry| entry.as_path() == path)
+        .or_else(|| {
+            let current = crate::folder::path_key(path);
+            images
+                .iter()
+                .position(|entry| crate::folder::path_key(entry) == current)
+        })?;
+    let target = if forward {
+        index + 1
+    } else {
+        index.checked_sub(1)?
+    };
+    images.get(target).cloned()
+}
+
 /// 取文件名做提示：整条路径会把浮层撑得很宽。
 fn file_name_of(path: &Path) -> String {
     path.file_name()
@@ -9322,7 +9371,46 @@ fn tab_close_targets(tab_count: usize, index: usize, action: TabCloseAction) -> 
 
 #[cfg(test)]
 mod language_tests {
-    use super::{tab_close_targets, trailing_letters, TabCloseAction};
+    use super::{adjacent_image, tab_close_targets, trailing_letters, TabCloseAction};
+
+    #[test]
+    fn arrows_move_to_adjacent_images_in_the_same_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "rustopen-adjacent-images-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        ));
+        let album = root.join("album");
+        std::fs::create_dir_all(&album).expect("create temp dir");
+        for name in ["B.PNG", "a.jpg", "c.webp", "notes.txt"] {
+            std::fs::write(album.join(name), []).expect("write fixture");
+        }
+        std::fs::create_dir(album.join("folder.png")).expect("create folder fixture");
+        std::fs::create_dir(album.join("sub")).expect("create subdir fixture");
+        std::fs::write(root.join("outside.png"), []).expect("write outside fixture");
+
+        let first = album.join("a.jpg");
+        let second = album.join("B.PNG");
+        let third = album.join("c.webp");
+        // 不区分大小写排序：a.jpg < B.PNG < c.webp；文本、目录和父目录图片不参与。
+        assert_eq!(adjacent_image(&first, false), None);
+        assert_eq!(adjacent_image(&first, true), Some(second.clone()));
+        assert_eq!(adjacent_image(&second, true), Some(third.clone()));
+        assert_eq!(adjacent_image(&second, false), Some(first.clone()));
+        assert_eq!(adjacent_image(&third, true), None);
+        assert_eq!(adjacent_image(&third, false), Some(second));
+        // 带 . / .. 的非规范路径也能定位当前图片。
+        let non_canonical = album.join("sub").join("..").join("a.jpg");
+        assert_eq!(
+            adjacent_image(&non_canonical, true),
+            Some(album.join("sub").join("..").join("B.PNG"))
+        );
+
+        std::fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
 
     #[test]
     fn compare_source_change_cancel_restores_existing_result() {
